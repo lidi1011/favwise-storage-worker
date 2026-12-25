@@ -1,0 +1,23 @@
+{
+  "name": "favwise-storage",
+  "main": "dist/index.js",
+  "compatibility_date": "2025-09-01",
+  "build": {
+    "command": "npm run build"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ASSETS"
+    }
+  ],
+  "secrets": {
+    "required": [
+      "STORAGE_WORKER_SECRET"
+    ]
+  }
+}

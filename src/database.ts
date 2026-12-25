@@ -1,0 +1,460 @@
+import {
+  builtInThemes,
+  WorkspaceDraft,
+  WorkspaceError,
+  type WorkspaceData,
+  type StorageRpcRequest,
+  type Bookmark,
+} from "./core/index.js";
+
+export interface Statement {
+  bind(...values: (string | number | null)[]): Statement;
+  all<T>(): Promise<{ results: T[] }>;
+  first<T>(): Promise<T | null>;
+  run(): Promise<unknown>;
+}
+export interface Database {
+  prepare(sql: string): Statement;
+  batch<T>(statements: Statement[]): Promise<{ results: T[] }[]>;
+}
+export interface Bindings {
+  DB: Database;
+  ASSETS: {
+    put(key: string, bytes: ArrayBuffer): Promise<unknown>;
+    get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
+    delete(key: string): Promise<void>;
+  };
+  STORAGE_WORKER_SECRET: string;
+}
+const generated = (name: string, path: string, type = "TEXT") =>
+  name + " " + type + " GENERATED ALWAYS AS (json_extract(doc,'$." + path + "')) STORED";
+const version = generated("version", "version", "INTEGER"),
+  sort = generated("sort_key", "sortKey") + " COLLATE BINARY";
+const group = generated("group_id", "groupId"),
+  folder = generated("folder_id", "folderId");
+const tables = {
+  groups: [version, sort],
+  folders: [version, sort, group, "UNIQUE(group_id,id)", "FOREIGN KEY(group_id) REFERENCES groups(id)"],
+  tags: [version, generated("name", "name") + " UNIQUE"],
+  bookmarks: [
+    version,
+    sort,
+    group,
+    folder,
+    generated("icon_asset", "iconAsset"),
+    "CHECK (folder_id IS NULL OR group_id IS NOT NULL)",
+    "FOREIGN KEY(group_id) REFERENCES groups(id)",
+    "FOREIGN KEY(group_id,folder_id) REFERENCES folders(group_id,id)",
+    "FOREIGN KEY(icon_asset) REFERENCES assets(id)",
+  ],
+  themes: [
+    version,
+    generated("background_asset", "tokens.background.value.assetId"),
+    "FOREIGN KEY(background_asset) REFERENCES assets(id)",
+  ],
+  user_preferences: [version],
+};
+const initialized = new WeakMap<Database, Promise<unknown>>();
+export async function ensureSchema(db: Database) {
+  let setup = initialized.get(db);
+  if (!setup) {
+    const sql = [
+      "CREATE TABLE IF NOT EXISTS schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, revision INTEGER CHECK(revision >= 0) NOT NULL)",
+      "INSERT OR IGNORE INTO schema_meta VALUES(1,1,0)",
+      "CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, object_key TEXT NOT NULL, sha256 TEXT NOT NULL, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL)",
+      ...Object.entries(tables).map(
+        ([table, cols]) =>
+          "CREATE TABLE IF NOT EXISTS " +
+          table +
+          " (id TEXT PRIMARY KEY, doc TEXT NOT NULL, " +
+          cols.join(",") +
+          ")",
+      ),
+      "CREATE TABLE IF NOT EXISTS bookmark_tags (bookmark_id TEXT REFERENCES bookmarks(id) ON DELETE CASCADE,tag_id TEXT REFERENCES tags(id),PRIMARY KEY(bookmark_id,tag_id))",
+      "CREATE TABLE IF NOT EXISTS batch_receipts (id TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS bookmark_position ON bookmarks(sort_key,id)",
+      "CREATE INDEX IF NOT EXISTS tag_bookmarks ON bookmark_tags(tag_id,bookmark_id)",
+    ];
+    setup = db.batch(sql.map((s) => db.prepare(s))).catch((e) => {
+      initialized.delete(db);
+      throw e;
+    });
+    initialized.set(db, setup);
+  }
+  await setup;
+}
+type Table = keyof typeof tables;
+const order: Record<Table, string> = {
+  groups: "sort_key,id",
+  folders: "sort_key,id",
+  bookmarks: "sort_key,id",
+  tags: "name,id",
+  themes: "id",
+  user_preferences: "id",
+};
+const select = (table: Table) => "SELECT doc FROM " + table + " ORDER BY " + order[table];
+export async function readWorkspace(db: Database) {
+  const tables = ["groups", "folders", "bookmarks", "tags", "themes", "user_preferences"] as const;
+  const [groups, folders, bookmarks, tags, themes, prefs, meta] = await db.batch<{ doc: string }>([
+    ...tables.map((t) => db.prepare(select(t))),
+    db.prepare("SELECT revision AS doc FROM schema_meta WHERE id=1"),
+  ]);
+  function rows<T>(result: { results: { doc: string }[] } | undefined): T[] {
+    return result!.results.map((r) => JSON.parse(r.doc));
+  }
+  const snapshot: WorkspaceData = {
+    groups: rows(groups),
+    folders: rows(folders),
+    bookmarks: rows(bookmarks),
+    tags: rows(tags),
+    themes: rows(themes),
+    preferences: rows<NonNullable<WorkspaceData["preferences"]>>(prefs)[0] ?? null,
+  };
+  return { snapshot, revision: Number(meta!.results[0]!.doc) };
+}
+
+const empty = (): WorkspaceData => ({
+  groups: [],
+  folders: [],
+  tags: [],
+  bookmarks: [],
+  themes: [],
+  preferences: null,
+});
+function documents(data: WorkspaceData, table: Table): Map<string, string> {
+  if (table === "themes") return new Map(data.themes.map((t) => [t.tokens.meta.id, JSON.stringify(t)]));
+  if (table === "user_preferences")
+    return new Map(data.preferences ? [["preferences", JSON.stringify(data.preferences)]] : []);
+  return new Map(data[table].map((r) => [r.id, JSON.stringify(r)]));
+}
+async function persist(
+  db: Database,
+  revision: number,
+  before: WorkspaceData,
+  after: WorkspaceData,
+  extra: Statement[] = [],
+  resetReceipts = false,
+) {
+  const statements = [
+    db.prepare("PRAGMA defer_foreign_keys=ON"),
+    db
+      .prepare("UPDATE schema_meta SET revision=CASE WHEN revision=? THEN revision+1 ELSE -1 END WHERE id=1")
+      .bind(revision),
+  ];
+  if (resetReceipts) {
+    for (const table of [
+      "bookmark_tags",
+      "bookmarks",
+      "folders",
+      "groups",
+      "tags",
+      "themes",
+      "user_preferences",
+      "batch_receipts",
+    ])
+      statements.push(db.prepare("DELETE FROM " + table));
+  }
+  for (const table of Object.keys(tables) as Table[]) {
+    const old = documents(before, table),
+      next = documents(after, table);
+    // Bind arrays through json_each so that a 200-bookmark migration chunk takes
+    // a handful of D1 queries, including the many-to-many links.
+    const changed = [...next].filter(([id, doc]) => old.get(id) !== doc);
+    const removed = [...old.keys()].filter(
+      (id) => !next.has(id) || (table === "tags" && old.get(id) !== next.get(id)),
+    );
+    if (removed.length)
+      statements.push(
+        db
+          .prepare("DELETE FROM " + table + " WHERE id IN (SELECT value FROM json_each(?))")
+          .bind(JSON.stringify(removed)),
+      );
+    for (let i = 0; i < changed.length; i += 100) {
+      const batch = changed.slice(i, i + 100);
+      const rows = JSON.stringify(batch);
+      statements.push(
+        db
+          .prepare(
+            "INSERT INTO " +
+              table +
+              "(id,doc) SELECT value->>0,value->>1 FROM json_each(?) WHERE true ON CONFLICT(id) DO UPDATE SET doc=excluded.doc",
+          )
+          .bind(rows),
+      );
+      if (table === "bookmarks") {
+        statements.push(
+          db
+            .prepare("DELETE FROM bookmark_tags WHERE bookmark_id IN (SELECT value->>0 FROM json_each(?))")
+            .bind(rows),
+          db
+            .prepare(
+              "INSERT INTO bookmark_tags SELECT row.value->>0,tag.value FROM json_each(?) row,json_each(row.value->>1,'$.tagIds') tag",
+            )
+            .bind(rows),
+        );
+      }
+      if (table === "themes") {
+        const refs = batch.flatMap(([, doc]) => {
+          const theme = JSON.parse(doc).tokens;
+          if (builtInThemes.some((t) => t.theme.meta.id === theme.meta.id))
+            throw new WorkspaceError("INVALID_COMMAND");
+          return theme.background.type === "image" ? [theme.background.value.assetId] : [];
+        });
+        if (refs.length) {
+          const n = await db
+            .prepare(
+              "SELECT count(*) AS n FROM assets WHERE id IN (SELECT value FROM json_each(?)) AND content_type IN ('image/png','image/webp','image/jpeg')",
+            )
+            .bind(JSON.stringify(refs))
+            .first<{ n: number }>();
+          if (n?.n !== new Set(refs).size) throw new WorkspaceError("INVALID_COMMAND");
+        }
+      }
+      if (table === "user_preferences") {
+        const refs = batch.flatMap(([, doc]) => {
+          const wp = JSON.parse(doc).wallpaper;
+          return wp?.kind === "asset" && typeof wp.assetId === "string" ? [wp.assetId] : [];
+        });
+        if (refs.length) {
+          const n = await db
+            .prepare(
+              "SELECT count(*) AS n FROM assets WHERE id IN (SELECT value FROM json_each(?)) AND content_type IN ('image/png','image/webp','image/jpeg','image/svg+xml')",
+            )
+            .bind(JSON.stringify(refs))
+            .first<{ n: number }>();
+          if (n?.n !== new Set(refs).size) throw new WorkspaceError("INVALID_COMMAND");
+        }
+      }
+    }
+  }
+  try {
+    await db.batch([...statements, ...extra]);
+  } catch (e) {
+    if (/revision >= 0|UNIQUE constraint/i.test(String(e))) throw new WorkspaceError("VERSION_CONFLICT");
+    if (/constraint/i.test(String(e))) throw new WorkspaceError("INVALID_COMMAND");
+    throw e;
+  }
+}
+type Command = StorageRpcRequest["command"];
+async function listBookmarks(db: Database, q: Extract<Command, { method: "listBookmarks" }>["args"]) {
+  const clauses: string[] = [],
+    params: (number | string)[] = [];
+  for (const [key, val] of [
+    ["group_id", q.groupId],
+    ["folder_id", q.folderId],
+  ] as const)
+    if (val) {
+      clauses.push(key + "=?");
+      params.push(val);
+    }
+  if (q.inNav !== undefined) clauses.push("group_id IS " + (q.inNav ? "NOT " : "") + "NULL");
+  if (q.hasSummary !== undefined)
+    clauses.push("length(trim(json_extract(doc,'$.summary'))) " + (q.hasSummary ? ">" : "=") + " 0");
+  if (q.tagId) {
+    clauses.push("id IN (SELECT bookmark_id FROM bookmark_tags WHERE tag_id=?)");
+    params.push(q.tagId);
+  }
+  if (q.q?.trim()) {
+    const term = q.q.trim().toLowerCase();
+    clauses.push(
+      "(instr(lower(json_extract(doc,'$.title')||' '||json_extract(doc,'$.url')||' '||json_extract(doc,'$.summary')),?)>0 OR id IN (SELECT bookmark_id FROM bookmark_tags JOIN tags ON tags.id=tag_id WHERE instr(lower(tags.name),?)>0))",
+    );
+    params.push(term, term);
+  }
+  const sort = {
+    position: "sort_key",
+    title: "json_extract(doc,'$.title')",
+    visits: "json_extract(doc,'$.clickCount') DESC",
+    newest: "json_extract(doc,'$.createdAt') DESC",
+    oldest: "json_extract(doc,'$.createdAt')",
+  }[q.sort ?? "position"];
+  const offset = Number(q.cursor ?? 0),
+    limit = q.limit ?? 100;
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new WorkspaceError("INVALID_COMMAND");
+  const { results } = await db
+    .prepare(
+      "SELECT doc FROM bookmarks" +
+        (clauses.length ? " WHERE " + clauses.join(" AND ") : "") +
+        " ORDER BY " +
+        sort +
+        ",id LIMIT ? OFFSET ?",
+    )
+    .bind(...params, limit + 1, offset)
+    .all<{ doc: string }>();
+  return {
+    items: results.slice(0, limit).map((r) => JSON.parse(r.doc) as Bookmark),
+    nextCursor: results.length > limit ? String(offset + limit) : null,
+  };
+}
+export async function sha256(data: ArrayBuffer | string) {
+  const bytes = await crypto.subtle.digest(
+    "SHA-256",
+    typeof data === "string" ? new TextEncoder().encode(data) : data,
+  );
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+// The first page covers a small workspace in a single round trip. Oversized rows
+// travel alone; the aggregate never materializes the full library in the isolate.
+async function exportPage(db: Database, args: Extract<Command, { method: "exportPage" }>["args"]) {
+  // D1 accepts five terms in a compound SELECT. The singleton preferences row
+  // shares the revision query and does not consume a collection cursor position.
+  const collections = ["groups", "folders", "tags", "bookmarks", "themes"] as const;
+  const union = collections
+    .map((table, i) => {
+      const key = order[table].split(",")[0]!;
+      return "SELECT " + i + " AS seq,'" + table + "' AS kind," + key + " AS sort_value,id,doc FROM " + table;
+    })
+    .join(" UNION ALL ");
+  const rows =
+    "WITH page AS (SELECT * FROM (" +
+    union +
+    ") ORDER BY seq,sort_value,id LIMIT 201 OFFSET ?), " +
+    "sized AS (SELECT *,row_number() OVER w AS n,sum(length(CAST(doc AS BLOB))) OVER w AS bytes FROM page WINDOW w AS (ORDER BY seq,sort_value,id)) " +
+    "SELECT kind,CASE WHEN n=1 OR (n<=200 AND bytes<=1048576) THEN doc END AS doc FROM sized ORDER BY n";
+  const [meta, records] = await db.batch<{
+    revision: number;
+    kind: (typeof collections)[number];
+    doc: string | null;
+  }>([
+    db.prepare(
+      "SELECT revision,(SELECT doc FROM user_preferences LIMIT 1) AS doc FROM schema_meta WHERE id=1",
+    ),
+    db.prepare(rows).bind(args.offset),
+  ]);
+  const revision = meta!.results[0]!.revision;
+  if (args.expectedRevision !== undefined && revision !== args.expectedRevision)
+    throw new WorkspaceError("VERSION_CONFLICT");
+  const data = empty();
+  const prefs = meta!.results[0]!.doc;
+  if (args.offset === 0 && prefs) data.preferences = JSON.parse(prefs);
+  let count = 0;
+  for (const r of records!.results) {
+    if (r.doc === null) break;
+    data[r.kind].push(JSON.parse(r.doc));
+    count++;
+  }
+  return {
+    snapshot: data,
+    revision,
+    nextOffset: records!.results.length > count ? args.offset + count : null,
+  };
+}
+export async function execute(db: Database, c: Command) {
+  switch (c.method) {
+    case "exportPage":
+      return exportPage(db, c.args);
+    case "getRevision":
+      return (await db.prepare("SELECT revision FROM schema_meta WHERE id=1").first<{ revision: number }>())!
+        .revision;
+    case "getBatchReceipt":
+      return (
+        (
+          await db
+            .prepare("SELECT digest FROM batch_receipts WHERE id=?")
+            .bind(c.args.key)
+            .first<{ digest: string }>()
+        )?.digest ?? null
+      );
+    case "getBookmarksById":
+      return (
+        await db
+          .prepare("SELECT doc FROM bookmarks WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id")
+          .bind(JSON.stringify(c.args.ids))
+          .all<{ doc: string }>()
+      ).results.map((r) => JSON.parse(r.doc));
+    case "listBookmarks":
+      return listBookmarks(db, c.args);
+    case "listGroups":
+    case "listFolders":
+    case "listTags":
+    case "listThemes":
+    case "getPreferences": {
+      const table = (
+        {
+          listGroups: "groups",
+          listFolders: "folders",
+          listTags: "tags",
+          listThemes: "themes",
+          getPreferences: "user_preferences",
+        } as const
+      )[c.method];
+      const stmt =
+        c.method === "listFolders" && c.args.groupId
+          ? db.prepare("SELECT doc FROM folders WHERE group_id=? ORDER BY sort_key,id").bind(c.args.groupId)
+          : db.prepare(select(table));
+      const rows = (await stmt.all<{ doc: string }>()).results.map((r) => JSON.parse(r.doc));
+      return c.method === "getPreferences" ? (rows[0] ?? null) : rows;
+    }
+  }
+  const committed = { committed: true };
+  if (c.method === "importData") {
+    const incoming = c.args.snapshot;
+    const revision =
+      c.args.expectedRevision ??
+      (await db.prepare("SELECT revision FROM schema_meta WHERE id=1").first<{ revision: number }>())!
+        .revision;
+    for (const rows of [incoming.groups, incoming.folders, incoming.bookmarks, incoming.tags]) {
+      if (new Set(rows.map((r) => r.id)).size !== rows.length) throw new WorkspaceError("INVALID_COMMAND");
+    }
+    if (new Set(incoming.themes.map((t) => t.tokens.meta.id)).size !== incoming.themes.length)
+      throw new WorkspaceError("INVALID_COMMAND");
+    if (c.args.append) {
+      if (
+        incoming.groups.length ||
+        incoming.tags.length ||
+        incoming.folders.length ||
+        incoming.themes.length ||
+        incoming.preferences
+      )
+        throw new WorkspaceError("INVALID_COMMAND");
+      const overlap = await db
+        .prepare("SELECT id FROM bookmarks WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1")
+        .bind(JSON.stringify(incoming.bookmarks.map((b) => b.id)))
+        .first();
+      if (overlap) throw new WorkspaceError("VERSION_CONFLICT");
+    }
+    await persist(db, revision, empty(), incoming, [], !c.args.append);
+    return committed;
+  }
+  const { snapshot, revision } = await readWorkspace(db);
+  if (c.method === "exportSnapshot") return snapshot;
+  if (c.method === "readWorkspace") return { snapshot, revision };
+  if (c.method === "commitChanges" && revision !== c.args.expectedRevision)
+    throw new WorkspaceError("VERSION_CONFLICT");
+  const draft = new WorkspaceDraft(
+    structuredClone(snapshot),
+    c.method === "commitChanges" ? c.args.timestamp : undefined,
+  );
+  const extra: Statement[] = [];
+  if (c.method === "commitChanges" && c.args.receipt)
+    extra.push(
+      db.prepare("INSERT INTO batch_receipts VALUES(?,?)").bind(c.args.receipt.key, c.args.receipt.digest),
+    );
+  if (c.method === "applyBatchPlan") {
+    const hash = await sha256(JSON.stringify(c.args.operations)),
+      key = c.args.idempotencyKey;
+    const old = await db
+      .prepare("SELECT digest FROM batch_receipts WHERE id=?")
+      .bind(key)
+      .first<{ digest: string }>();
+    if (old) {
+      if (old.digest !== hash) throw new WorkspaceError("VERSION_CONFLICT");
+      return committed;
+    }
+    for (const op of c.args.operations) draft.apply(op);
+    extra.push(db.prepare("INSERT INTO batch_receipts VALUES(?,?)").bind(key, hash));
+  } else if (c.method === "commitChanges") for (const op of c.args.changes) draft.apply(op);
+  else draft.apply(c);
+  try {
+    await persist(db, revision, snapshot, draft.data, extra);
+  } catch (e) {
+    if (c.method !== "applyBatchPlan" || !(e instanceof WorkspaceError) || e.code !== "VERSION_CONFLICT")
+      throw e;
+    const receipt = await db
+      .prepare("SELECT digest FROM batch_receipts WHERE id=?")
+      .bind(c.args.idempotencyKey)
+      .first<{ digest: string }>();
+    if (receipt?.digest !== (await sha256(JSON.stringify(c.args.operations)))) throw e;
+  }
+  return committed;
+}

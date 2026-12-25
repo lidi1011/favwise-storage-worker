@@ -1,0 +1,2 @@
+# Enter your own high-entropy value in the deployment form or Wrangler's secret prompt.
+STORAGE_WORKER_SECRET=

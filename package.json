@@ -1,0 +1,28 @@
+{
+  "name": "favwise-storage-worker",
+  "version": "1.0.0",
+  "description": "Self-hosted Cloudflare Worker (D1 + R2) storage backend for Favwise compute-storage separation.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=browser --outfile=dist/index.js",
+    "test": "tsx --test test/*.test.ts",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "fractional-indexing": "^3.2.0",
+    "hono": "^4.0.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,194 @@
+import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { HTTPException } from "hono/http-exception";
+import { AssetMeta, Id, StorageRpcRequest, WorkspaceError } from "./core/index.js";
+import { ensureSchema, execute, sha256, type Bindings } from "./database.js";
+
+const app = new Hono<{ Bindings: Bindings }>();
+const failed = (code: string) => ({ protocolVersion: 1, ok: false, code });
+const payloadTooLarge = (c: { json: (body: unknown, status: 413) => Response }) =>
+  c.json(failed("PAYLOAD_TOO_LARGE"), 413);
+const sha256Pattern = /^[a-f0-9]{64}$/;
+const ephemeralKey = (id: string) => "ephemeral/" + id;
+let signingKey: Promise<CryptoKey> | undefined;
+async function authorized(header: string | undefined, secret: string) {
+  if (!secret || !header?.startsWith("Bearer ")) return false;
+  signingKey ??= crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const key = await signingKey,
+    encode = (s: string) => new TextEncoder().encode(s);
+  const mac = await crypto.subtle.sign("HMAC", key, encode(secret));
+  return crypto.subtle.verify("HMAC", key, mac, encode(header.slice(7)));
+}
+app.use("*", async (c, next) => {
+  if (c.req.header("X-Difu-Storage-Protocol") !== "1") return c.json(failed("UNSUPPORTED_VERSION"), 400);
+  if (!(await authorized(c.req.header("Authorization"), c.env.STORAGE_WORKER_SECRET)))
+    return c.json(failed("READ_ONLY"), 401);
+  await ensureSchema(c.env.DB);
+  await next();
+});
+app.onError((e, c) => {
+  if (e instanceof HTTPException) {
+    if (e.status === 413) return c.json(failed("PAYLOAD_TOO_LARGE"), 413);
+    return c.json(failed("INVALID_COMMAND"), e.status);
+  }
+  if (e instanceof WorkspaceError)
+    return c.json(failed(e.code), e.code === "VERSION_CONFLICT" ? 409 : e.code === "NOT_FOUND" ? 404 : 400);
+  if (e instanceof SyntaxError) return c.json(failed("INVALID_COMMAND"), 400);
+  return c.json({ code: "STORAGE_ERROR" }, 500);
+});
+app.get("/rpc/v1/meta", async (c) => {
+  const tables = ["bookmarks", "groups", "folders", "tags", "assets"];
+  const results = await c.env.DB.batch<{ n: number }>([
+    ...tables.map((t) => c.env.DB.prepare("SELECT count(*) AS n FROM " + t)),
+    c.env.DB.prepare("SELECT schema_version AS n FROM schema_meta WHERE id=1"),
+  ]);
+  return c.json({
+    protocolVersion: 1,
+    schemaVersion: results[tables.length]!.results[0]!.n,
+    capabilities: ["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2"],
+    storageStats: Object.fromEntries(tables.map((t, i) => [t, results[i]!.results[0]!.n])),
+  });
+});
+app.post("/rpc/v1/execute", bodyLimit({ maxSize: 64 * 1024 * 1024, onError: payloadTooLarge }), async (c) => {
+  const body = await c.req.json();
+  if (body?.protocolVersion !== 1) return c.json(failed("UNSUPPORTED_VERSION"), 400);
+  const input = StorageRpcRequest.safeParse(body);
+  if (!input.success) return c.json(failed("INVALID_COMMAND"), 400);
+  const { command } = input.data;
+  return c.json({
+    protocolVersion: 1,
+    ok: true,
+    result: { method: command.method, data: await execute(c.env.DB, command) },
+  });
+});
+const columns = "id,sha256,content_type AS contentType,size_bytes AS sizeBytes";
+app.get("/rpc/v1/assets", async (c) => {
+  const base = "SELECT " + columns + " FROM assets ORDER BY id";
+  if (c.req.query("limit") === undefined)
+    return c.json((await c.env.DB.prepare(base).all<AssetMeta>()).results);
+  const limit = Number(c.req.query("limit")),
+    offset = Number(c.req.query("offset") ?? 0);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500 || !Number.isSafeInteger(offset) || offset < 0)
+    return c.json(failed("INVALID_COMMAND"), 400);
+  return c.json(
+    (
+      await c.env.DB.prepare(base + " LIMIT ? OFFSET ?")
+        .bind(limit, offset)
+        .all<AssetMeta>()
+    ).results,
+  );
+});
+app.use("/rpc/v1/assets/:id", async (c, next) => {
+  if (!Id.safeParse(c.req.param("id")).success) return c.json(failed("INVALID_COMMAND"), 400);
+  await next();
+});
+function assetType(bytes: ArrayBuffer) {
+  const b = new Uint8Array(bytes);
+  const starts = (pattern: number[]) => pattern.every((v, i) => b[i] === v);
+  if (starts([137, 80, 78, 71, 13, 10, 26, 10])) return "image/png";
+  if (starts([255, 216, 255])) return "image/jpeg";
+  if (starts([0, 0, 1, 0])) return "image/x-icon";
+  const prefix = new TextDecoder().decode(b.subarray(0, 1024)).trimStart();
+  if (prefix.startsWith("RIFF") && new TextDecoder().decode(b.subarray(8, 12)) === "WEBP")
+    return "image/webp";
+  if (/^(?:<\?xml[^>]*>\s*)?<svg[\s/>]/i.test(prefix)) return "image/svg+xml";
+  return null;
+}
+app.put("/rpc/v1/assets/:id", bodyLimit({ maxSize: 2 * 1024 * 1024, onError: payloadTooLarge }), async (c) => {
+  const id = c.req.param("id"),
+    bytes = await c.req.arrayBuffer();
+  const contentType = c.req.header("Content-Type");
+  const expectedSha = c.req.header("X-Difu-Sha256") ?? "";
+  if (contentType === "application/json") {
+    if (!sha256Pattern.test(expectedSha) || (await sha256(bytes)) !== expectedSha)
+      return c.json(failed("INVALID_COMMAND"), 400);
+    try {
+      JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return c.json(failed("INVALID_COMMAND"), 400);
+    }
+    const key = ephemeralKey(id);
+    await c.env.ASSETS.put(key, bytes);
+    const obj = await c.env.ASSETS.get(key);
+    if (!obj || (await sha256(await obj.arrayBuffer())) !== expectedSha) {
+      await c.env.ASSETS.delete(key);
+      throw new Error("Checksum mismatch");
+    }
+    return c.json({ committed: true });
+  }
+  const meta = AssetMeta.safeParse({
+    id,
+    contentType,
+    sha256: expectedSha,
+    sizeBytes: bytes.byteLength,
+  });
+  if (
+    !meta.success ||
+    assetType(bytes) !== meta.data.contentType ||
+    (await sha256(bytes)) !== meta.data.sha256
+  )
+    return c.json(failed("INVALID_COMMAND"), 400);
+  const key = crypto.randomUUID(),
+    { DB, ASSETS } = c.env;
+  await ASSETS.put(key, bytes);
+  const obj = await ASSETS.get(key);
+  if (!obj || (await sha256(await obj.arrayBuffer())) !== meta.data.sha256) {
+    await ASSETS.delete(key);
+    throw new Error("Checksum mismatch");
+  }
+  const [old, stored] = await DB.batch<{ object_key: string }>([
+    DB.prepare("SELECT object_key FROM assets WHERE id=?").bind(id),
+    DB.prepare(
+      "INSERT INTO assets(id,object_key,sha256,content_type,size_bytes) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET object_key=excluded.object_key,size_bytes=excluded.size_bytes WHERE assets.sha256=excluded.sha256 AND assets.content_type=excluded.content_type RETURNING object_key",
+    ).bind(id, key, meta.data.sha256, meta.data.contentType, bytes.byteLength),
+  ]);
+  if (!stored!.results.length) {
+    await ASSETS.delete(key);
+    throw new WorkspaceError("VERSION_CONFLICT");
+  }
+  const previous = old!.results[0];
+  if (previous) await ASSETS.delete(previous.object_key);
+  return c.json({ committed: true });
+});
+app.get("/rpc/v1/assets/:id", async (c) => {
+  const id = c.req.param("id");
+  const row = await c.env.DB.prepare("SELECT " + columns + ",object_key FROM assets WHERE id=?")
+    .bind(id)
+    .first<AssetMeta & { object_key: string }>();
+  if (!row) {
+    if (c.req.header("Accept") === "application/json") {
+      const obj = await c.env.ASSETS.get(ephemeralKey(id));
+      const bytes = await obj?.arrayBuffer();
+      if (bytes) {
+        const sum = await sha256(bytes);
+        return c.body(bytes, 200, {
+          "Content-Type": "application/json",
+          "X-Difu-Sha256": sum,
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
+        });
+      }
+    }
+    throw new WorkspaceError("NOT_FOUND");
+  }
+  const obj = await c.env.ASSETS.get(row.object_key),
+    bytes = await obj?.arrayBuffer();
+  if (!bytes || bytes.byteLength !== row.sizeBytes || (await sha256(bytes)) !== row.sha256)
+    throw new Error("Checksum mismatch");
+  return c.body(bytes, 200, {
+    "Content-Type": row.contentType,
+    "X-Difu-Sha256": row.sha256,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "sandbox",
+  });
+});
+app.delete("/rpc/v1/assets/:id", async (c) => {
+  const id = c.req.param("id");
+  const row = await c.env.DB.prepare("DELETE FROM assets WHERE id=? RETURNING object_key")
+    .bind(id)
+    .first<{ object_key: string }>();
+  if (row) await c.env.ASSETS.delete(row.object_key);
+  await c.env.ASSETS.delete(ephemeralKey(id));
+  return c.json({ committed: true });
+});
+export default app;
