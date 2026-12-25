@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getPlatformProxy } from "wrangler";
 import { defaultPreferences } from "../src/core/index.js";
-import { ensureSchema, execute, type Bindings } from "../src/database.js";
+import app from "../src/index.js";
+import { ensureSchema, execute, sha256, type Bindings } from "../src/database.js";
 
 test("Wrangler local D1 accepts snapshot imports and paginated collection queries", async (t) => {
   process.env.STORAGE_WORKER_SECRET = crypto.randomUUID();
@@ -81,4 +82,29 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   assert.equal(foldersInG2.length, 1);
   assert.equal(foldersInG2[0]!.id, "f1");
   assert.equal(foldersInG2[0]!.version, 2);
+
+  // Real D1 + R2 PUT /rpc/v1/assets/:id with native { sha256 } and idempotent fast-path.
+  const secret = process.env.STORAGE_WORKER_SECRET!;
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + secret };
+  const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 42, 43]).buffer;
+  const hash = await sha256(png);
+  const env: Bindings = { ...runtime.env, STORAGE_WORKER_SECRET: secret };
+  const put1 = await app.request(
+    "http://worker/rpc/v1/assets/d1-icon",
+    { method: "PUT", headers: { ...headers, "Content-Type": "image/png", "X-Difu-Sha256": hash }, body: png },
+    env,
+  );
+  assert.equal(put1.status, 200);
+  const put2 = await app.request(
+    "http://worker/rpc/v1/assets/d1-icon",
+    { method: "PUT", headers: { ...headers, "Content-Type": "image/png", "X-Difu-Sha256": hash }, body: png },
+    env,
+  );
+  assert.equal(put2.status, 200);
+  const head1 = await app.request("http://worker/rpc/v1/assets/d1-icon", { method: "HEAD", headers }, env);
+  assert.equal(head1.status, 200);
+  assert.equal(head1.headers.get("X-Difu-Sha256"), hash);
+  const get1 = await app.request("http://worker/rpc/v1/assets/d1-icon", { headers }, env);
+  assert.equal(get1.status, 200);
+  assert.equal(await sha256(await get1.arrayBuffer()), hash);
 });

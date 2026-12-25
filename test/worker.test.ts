@@ -150,8 +150,11 @@ test("negotiated private Worker, transactional RPC, receipts and verified object
   ]);
   objects.set([...objects.keys()][0]!, new ArrayBuffer(1));
   assert.equal((await req("assets/pic")).status, 500);
+  assert.equal((await req("assets/pic", { method: "HEAD" })).status, 410);
+  // Repeating PUT with the valid backup heals the corrupted underlying R2 object and removes the broken object.
   assert.equal((await put(hash, "image/png")).status, 200);
   assert.equal((await req("assets/pic")).status, 200);
+  assert.equal((await req("assets/pic", { method: "HEAD" })).status, 200);
   assert.equal(objects.size, 1);
   assert.equal((await req("assets/pic", { method: "DELETE" })).status, 200);
   assert.equal((await req("assets/pic")).status, 404);
@@ -354,4 +357,278 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
     list.result.data.items.map((b) => b.url),
     targets.map((t) => t.url),
   );
+});
+
+test("PUT /rpc/v1/assets/:id fast-path skips R2 writes, validates native sha256 without get readback, and handles concurrent races", async (t) => {
+  const { env, sqlite, objects } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+
+  let putCalls = 0;
+  let getCalls = 0;
+  let deleteCalls = 0;
+  const putOptions: Array<{ sha256?: string } | undefined> = [];
+  let forcePutReturnNull = false;
+  let corruptBeforePut = false;
+  const origPut = env.ASSETS.put.bind(env.ASSETS);
+  const origGet = env.ASSETS.get.bind(env.ASSETS);
+  const origDelete = env.ASSETS.delete.bind(env.ASSETS);
+
+  env.ASSETS.put = async (key, bytes, options) => {
+    putCalls++;
+    putOptions.push(options);
+    if (forcePutReturnNull) return null;
+    if (corruptBeforePut) {
+      const tampered = new Uint8Array(bytes.slice(0));
+      tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff;
+      return origPut(key, tampered.buffer, options);
+    }
+    return origPut(key, bytes, options);
+  };
+  env.ASSETS.get = async (key) => {
+    getCalls++;
+    return origGet(key);
+  };
+  env.ASSETS.delete = async (key) => {
+    deleteCalls++;
+    return origDelete(key);
+  };
+
+  const req = (path: string, init: RequestInit = {}) =>
+    app.request("http://worker/rpc/v1/" + path, { ...init, headers: { ...headers, ...init.headers } }, env);
+
+  const png1 = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]).buffer;
+  const sha1 = await sha256(png1);
+  const png2 = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]).buffer;
+  const sha2 = await sha256(png2);
+
+  // 1) Initial PUT passes { sha256 } to ASSETS.put and performs 0 ASSETS.get readbacks.
+  const firstRes = await req("assets/fast-1", {
+    method: "PUT",
+    body: png1,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+  });
+  assert.equal(firstRes.status, 200);
+  assert.equal(putCalls, 1);
+  assert.equal(getCalls, 0);
+  assert.deepEqual(putOptions[0], { sha256: sha1 });
+  assert.equal(objects.size, 1);
+
+  // 2) Repeated identical PUT hits D1 idempotent fast-path: 0 ASSETS.put, 0 ASSETS.get, 0 ASSETS.delete.
+  const dupRes = await req("assets/fast-1", {
+    method: "PUT",
+    body: png1,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+  });
+  assert.equal(dupRes.status, 200);
+  assert.equal(putCalls, 1, "idempotent fast-path must skip R2 put");
+  assert.equal(getCalls, 0);
+  assert.equal(deleteCalls, 0);
+  assert.equal(objects.size, 1);
+
+  // 3) Conflicting SHA for existing ID fails fast with 409 VERSION_CONFLICT and 0 R2 puts.
+  const conflictRes = await req("assets/fast-1", {
+    method: "PUT",
+    body: png2,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+  });
+  assert.equal(conflictRes.status, 409);
+  assert.equal((await conflictRes.json()).code, "VERSION_CONFLICT");
+  assert.equal(putCalls, 1, "conflict fast-path must reject before R2 put");
+  assert.equal(objects.size, 1);
+
+  // 4) Ephemeral application/json PUT also uses native { sha256 } with 0 ASSETS.get readbacks.
+  const jsonBytes = new TextEncoder().encode(JSON.stringify({ items: [] })).buffer;
+  const jsonSha = await sha256(jsonBytes);
+  const jsonRes = await req("assets/ai-plan-fast", {
+    method: "PUT",
+    body: jsonBytes,
+    headers: { "Content-Type": "application/json", "X-Difu-Sha256": jsonSha },
+  });
+  assert.equal(jsonRes.status, 200);
+  assert.equal(putCalls, 2);
+  assert.equal(getCalls, 0);
+  assert.deepEqual(putOptions[1], { sha256: jsonSha });
+
+  // 5) R2 checksum mismatch (simulated via tampered bytes failing native sha256 check) rejects with 500 and writes 0 D1 rows or R2 objects.
+  const objectsBeforeFailure = objects.size;
+  corruptBeforePut = true;
+  const corruptRes = await req("assets/fast-corrupt", {
+    method: "PUT",
+    body: png2,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+  });
+  corruptBeforePut = false;
+  assert.equal(corruptRes.status, 500);
+  assert.equal(objects.size, objectsBeforeFailure);
+  assert.equal(sqlite.prepare("SELECT id FROM assets WHERE id='fast-corrupt'").get(), undefined);
+
+  // 6) Falsy R2 put return cleans up and returns 500 without inserting into D1.
+  forcePutReturnNull = true;
+  const nullPutRes = await req("assets/fast-null", {
+    method: "PUT",
+    body: png2,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+  });
+  forcePutReturnNull = false;
+  assert.equal(nullPutRes.status, 500);
+  assert.equal(objects.size, objectsBeforeFailure);
+  assert.equal(sqlite.prepare("SELECT id FROM assets WHERE id='fast-null'").get(), undefined);
+
+  // 7) Concurrent identical PUT race: two requests both pass the initial SELECT before either inserts,
+  //    both succeed 200, and the loser deletes its own unused R2 object so 0 orphans remain.
+  const origPutForRace = env.ASSETS.put;
+  let releaseBarrier!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    releaseBarrier = resolve;
+  });
+  let arrived = 0;
+  env.ASSETS.put = async (key, bytes, options) => {
+    const res = await origPutForRace(key, bytes, options);
+    arrived++;
+    if (arrived === 2) releaseBarrier();
+    await barrier;
+    return res;
+  };
+  const objectsBeforeRace = objects.size;
+  const [raceA, raceB] = await Promise.all([
+    req("assets/race-same", {
+      method: "PUT",
+      body: png2,
+      headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+    }),
+    req("assets/race-same", {
+      method: "PUT",
+      body: png2,
+      headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+    }),
+  ]);
+  env.ASSETS.put = origPutForRace;
+  assert.equal(raceA.status, 200);
+  assert.equal(raceB.status, 200);
+  assert.equal(objects.size, objectsBeforeRace + 1, "concurrent identical PUTs must not leak orphan R2 objects");
+  assert.equal((await req("assets/race-same")).status, 200);
+
+  // 8) Concurrent conflicting PUT race: one succeeds 200, the other returns 409 and deletes its unused R2 object.
+  let releaseConflictBarrier!: () => void;
+  const conflictBarrier = new Promise<void>((resolve) => {
+    releaseConflictBarrier = resolve;
+  });
+  let conflictArrived = 0;
+  env.ASSETS.put = async (key, bytes, options) => {
+    const res = await origPutForRace(key, bytes, options);
+    conflictArrived++;
+    if (conflictArrived === 2) releaseConflictBarrier();
+    await conflictBarrier;
+    return res;
+  };
+  const objectsBeforeConflictRace = objects.size;
+  const [cA, cB] = await Promise.all([
+    req("assets/race-conflict", {
+      method: "PUT",
+      body: png1,
+      headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+    }),
+    req("assets/race-conflict", {
+      method: "PUT",
+      body: png2,
+      headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+    }),
+  ]);
+  env.ASSETS.put = origPutForRace;
+  assert.deepEqual([cA.status, cB.status].sort(), [200, 409]);
+  assert.equal(
+    objects.size,
+    objectsBeforeConflictRace + 1,
+    "concurrent conflicting PUTs must clean up losing R2 object",
+  );
+  assert.equal((await req("assets/race-conflict")).status, 200);
+
+  // 9) Missing or corrupted underlying R2 object is detected by HEAD (410) and healed by PUT,
+  //    while healthy objects remain 0-write on HEAD and repeat PUT.
+  const getsBeforeHead = getCalls;
+  const healthyHeadRes = await req("assets/fast-1", { method: "HEAD" });
+  assert.equal(healthyHeadRes.status, 200);
+  assert.equal(healthyHeadRes.headers.get("X-Difu-Sha256"), sha1);
+  assert.equal(getCalls, getsBeforeHead, "HEAD on healthy object with R2 checksums must not call ASSETS.get");
+
+  const fast1Row = sqlite.prepare("SELECT object_key FROM assets WHERE id='fast-1'").get() as { object_key: string };
+  objects.delete(fast1Row.object_key);
+  const missingHeadRes = await req("assets/fast-1", { method: "HEAD" });
+  assert.equal(missingHeadRes.status, 410);
+  assert.equal(missingHeadRes.headers.get("X-Difu-Asset-State"), "corrupt");
+  const putsBeforeHeal = putCalls;
+  const healMissingRes = await req("assets/fast-1", {
+    method: "PUT",
+    body: png1,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+  });
+  assert.equal(healMissingRes.status, 200);
+  assert.equal(putCalls, putsBeforeHeal + 1, "missing underlying R2 object must be re-written to heal");
+  assert.equal((await req("assets/fast-1")).status, 200);
+
+  // 10) Lost D1 INSERT ack guard: if D1 commits the row and then throws a communication error,
+  //     Worker must re-check D1 and MUST NOT delete the newly committed R2 object!
+  const origPrepare = env.DB.prepare.bind(env.DB);
+  let failInsertAfterCommit = true;
+  env.DB.prepare = (sql: string) => {
+    const stmt = origPrepare(sql);
+    if (failInsertAfterCommit && sql.startsWith("INSERT INTO assets")) {
+      const origBind = stmt.bind.bind(stmt);
+      stmt.bind = (...values) => {
+        const bound = origBind(...values);
+        const origFirst = bound.first.bind(bound);
+        bound.first = async <T,>() => {
+          await origFirst<T>();
+          failInsertAfterCommit = false;
+          throw new Error("Simulated D1 transport drop after commit");
+        };
+        return bound;
+      };
+    }
+    return stmt;
+  };
+  const lostAckRes = await req("assets/lost-d1-ack", {
+    method: "PUT",
+    body: png2,
+    headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha2 },
+  });
+  env.DB.prepare = origPrepare;
+  assert.equal(lostAckRes.status, 500);
+  const readAfterLostAck = await req("assets/lost-d1-ack");
+  assert.equal(
+    readAfterLostAck.status,
+    200,
+    "R2 object committed to D1 before a lost ack must remain readable (never blindly deleted)",
+  );
+  assert.equal(await sha256(await readAfterLostAck.arrayBuffer()), sha2);
+
+  // 11) Keyset pagination (`after`) stays immune to lower-ID concurrent insertions.
+  for (const id of ["k-b", "k-c", "k-d", "k-e"]) {
+    assert.equal(
+      (
+        await req("assets/" + id, {
+          method: "PUT",
+          body: png1,
+          headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+        })
+      ).status,
+      200,
+    );
+  }
+  const page1 = (await (await req("assets?limit=2&after=k-a")).json()) as Array<{ id: string }>;
+  assert.deepEqual(page1.map((x) => x.id), ["k-b", "k-c"]);
+  // Insert an ID sorting BEFORE page1 before requesting page 2 with `after=k-c`.
+  assert.equal(
+    (
+      await req("assets/k-a", {
+        method: "PUT",
+        body: png1,
+        headers: { "Content-Type": "image/png", "X-Difu-Sha256": sha1 },
+      })
+    ).status,
+    200,
+  );
+  const page2 = (await (await req("assets?limit=2&after=k-c")).json()) as Array<{ id: string }>;
+  assert.deepEqual(page2.map((x) => x.id), ["k-d", "k-e"]);
 });

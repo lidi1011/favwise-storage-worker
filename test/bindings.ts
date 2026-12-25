@@ -43,12 +43,37 @@ export function localBindings() {
       }
     },
   };
+  const storedChecksums = new Map<string, { bytesRef: ArrayBuffer; sha256: ArrayBuffer }>();
   const env: Bindings = {
     DB,
     STORAGE_WORKER_SECRET: crypto.randomUUID(),
     ASSETS: {
-      async put(key, bytes) {
-        objects.set(key, bytes.slice(0));
+      async put(key, bytes, options) {
+        const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
+        if (options?.sha256 !== undefined) {
+          const actual = Array.from(new Uint8Array(digestBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+          if (actual !== options.sha256.toLowerCase()) {
+            throw new Error("R2 checksum mismatch");
+          }
+        }
+        const copy = bytes.slice(0);
+        objects.set(key, copy);
+        if (options?.sha256 !== undefined) {
+          storedChecksums.set(key, { bytesRef: copy, sha256: digestBuf });
+        } else {
+          storedChecksums.delete(key);
+        }
+        return { key, size: copy.byteLength };
+      },
+      async head(key) {
+        const value = objects.get(key);
+        if (!value) return null;
+        const meta = storedChecksums.get(key);
+        if (meta && meta.bytesRef === value) {
+          return { size: value.byteLength, checksums: { sha256: meta.sha256 } };
+        }
+        const digestBuf = await crypto.subtle.digest("SHA-256", value);
+        return { size: value.byteLength, checksums: { sha256: digestBuf } };
       },
       async get(key) {
         const value = objects.get(key);
@@ -62,6 +87,7 @@ export function localBindings() {
       },
       async delete(key) {
         objects.delete(key);
+        storedChecksums.delete(key);
       },
     },
   };

@@ -20,7 +20,10 @@ export interface Database {
 export interface Bindings {
   DB: Database;
   ASSETS: {
-    put(key: string, bytes: ArrayBuffer): Promise<unknown>;
+    put(key: string, bytes: ArrayBuffer, options?: { sha256?: string }): Promise<unknown>;
+    head?(
+      key: string,
+    ): Promise<{ size: number; checksums?: { sha256?: ArrayBuffer | Uint8Array | string } } | null>;
     get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>;
     delete(key: string): Promise<void>;
   };

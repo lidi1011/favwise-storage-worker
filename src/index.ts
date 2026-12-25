@@ -72,16 +72,29 @@ app.post("/rpc/v1/execute", bodyLimit({ maxSize: 64 * 1024 * 1024, onError: payl
 });
 const columns = "id,sha256,content_type AS contentType,size_bytes AS sizeBytes";
 app.get("/rpc/v1/assets", async (c) => {
-  const base = "SELECT " + columns + " FROM assets ORDER BY id";
+  const base = "SELECT " + columns + " FROM assets";
   if (c.req.query("limit") === undefined)
-    return c.json((await c.env.DB.prepare(base).all<AssetMeta>()).results);
-  const limit = Number(c.req.query("limit")),
-    offset = Number(c.req.query("offset") ?? 0);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500 || !Number.isSafeInteger(offset) || offset < 0)
+    return c.json((await c.env.DB.prepare(base + " ORDER BY id").all<AssetMeta>()).results);
+  const limit = Number(c.req.query("limit"));
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+    return c.json(failed("INVALID_COMMAND"), 400);
+  const after = c.req.query("after");
+  if (after !== undefined) {
+    if (!Id.safeParse(after).success) return c.json(failed("INVALID_COMMAND"), 400);
+    return c.json(
+      (
+        await c.env.DB.prepare(base + " WHERE id > ? ORDER BY id LIMIT ?")
+          .bind(after, limit)
+          .all<AssetMeta>()
+      ).results,
+    );
+  }
+  const offset = Number(c.req.query("offset") ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0)
     return c.json(failed("INVALID_COMMAND"), 400);
   return c.json(
     (
-      await c.env.DB.prepare(base + " LIMIT ? OFFSET ?")
+      await c.env.DB.prepare(base + " ORDER BY id LIMIT ? OFFSET ?")
         .bind(limit, offset)
         .all<AssetMeta>()
     ).results,
@@ -91,6 +104,43 @@ app.use("/rpc/v1/assets/:id", async (c, next) => {
   if (!Id.safeParse(c.req.param("id")).success) return c.json(failed("INVALID_COMMAND"), 400);
   await next();
 });
+function r2Sha256Hex(checksums?: { sha256?: ArrayBuffer | Uint8Array | string }): string | null {
+  const value = checksums?.sha256;
+  if (!value) return null;
+  if (typeof value === "string") return value.toLowerCase();
+  const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function verifyR2Object(
+  assets: Bindings["ASSETS"],
+  key: string,
+  expectedSize: number,
+  expectedSha: string,
+): Promise<boolean> {
+  if (assets.head) {
+    const headObj = await assets.head(key);
+    if (!headObj || headObj.size !== expectedSize) return false;
+    const headSha = r2Sha256Hex(headObj.checksums);
+    if (headSha !== null) return headSha === expectedSha;
+  }
+  const obj = await assets.get(key);
+  const storedBytes = await obj?.arrayBuffer();
+  if (!storedBytes || storedBytes.byteLength !== expectedSize) return false;
+  return (await sha256(storedBytes)) === expectedSha;
+}
+async function deleteR2KeyWithRetry(assets: Bindings["ASSETS"], key: string, maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await assets.delete(key);
+      return true;
+    } catch {
+      if (attempt === maxAttempts) {
+        console.warn(`[storage-worker] failed to delete unreferenced R2 object key after ${maxAttempts} attempts`);
+      }
+    }
+  }
+  return false;
+}
 function assetType(bytes: ArrayBuffer) {
   const b = new Uint8Array(bytes);
   const starts = (pattern: number[]) => pattern.every((v, i) => b[i] === v);
@@ -117,10 +167,9 @@ app.put("/rpc/v1/assets/:id", bodyLimit({ maxSize: 2 * 1024 * 1024, onError: pay
       return c.json(failed("INVALID_COMMAND"), 400);
     }
     const key = ephemeralKey(id);
-    await c.env.ASSETS.put(key, bytes);
-    const obj = await c.env.ASSETS.get(key);
-    if (!obj || (await sha256(await obj.arrayBuffer())) !== expectedSha) {
-      await c.env.ASSETS.delete(key);
+    const putResult = await c.env.ASSETS.put(key, bytes, { sha256: expectedSha });
+    if (!putResult) {
+      await deleteR2KeyWithRetry(c.env.ASSETS, key);
       throw new Error("Checksum mismatch");
     }
     return c.json({ committed: true });
@@ -137,26 +186,71 @@ app.put("/rpc/v1/assets/:id", bodyLimit({ maxSize: 2 * 1024 * 1024, onError: pay
     (await sha256(bytes)) !== meta.data.sha256
   )
     return c.json(failed("INVALID_COMMAND"), 400);
-  const key = crypto.randomUUID(),
-    { DB, ASSETS } = c.env;
-  await ASSETS.put(key, bytes);
-  const obj = await ASSETS.get(key);
-  if (!obj || (await sha256(await obj.arrayBuffer())) !== meta.data.sha256) {
-    await ASSETS.delete(key);
+  const { DB, ASSETS } = c.env;
+  const existing = await DB.prepare(
+    "SELECT object_key, sha256, content_type AS contentType, size_bytes AS sizeBytes FROM assets WHERE id=?",
+  )
+    .bind(id)
+    .first<{ object_key: string; sha256: string; contentType: string; sizeBytes: number }>();
+  let needsHeal = false;
+  if (existing) {
+    if (existing.sha256 !== meta.data.sha256 || existing.contentType !== meta.data.contentType) {
+      throw new WorkspaceError("VERSION_CONFLICT");
+    }
+    if (await verifyR2Object(ASSETS, existing.object_key, existing.sizeBytes, existing.sha256)) {
+      return c.json({ committed: true });
+    }
+    needsHeal = true;
+  }
+  const key = crypto.randomUUID();
+  const putResult = await ASSETS.put(key, bytes, { sha256: meta.data.sha256 });
+  if (!putResult) {
+    await deleteR2KeyWithRetry(ASSETS, key);
     throw new Error("Checksum mismatch");
   }
-  const [old, stored] = await DB.batch<{ object_key: string }>([
-    DB.prepare("SELECT object_key FROM assets WHERE id=?").bind(id),
-    DB.prepare(
-      "INSERT INTO assets(id,object_key,sha256,content_type,size_bytes) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET object_key=excluded.object_key,size_bytes=excluded.size_bytes WHERE assets.sha256=excluded.sha256 AND assets.content_type=excluded.content_type RETURNING object_key",
-    ).bind(id, key, meta.data.sha256, meta.data.contentType, bytes.byteLength),
-  ]);
-  if (!stored!.results.length) {
-    await ASSETS.delete(key);
+  let stored: { object_key: string } | null;
+  let previousObjectKey: string | null = null;
+  try {
+    if (needsHeal) {
+      const [old, updated] = await DB.batch<{ object_key: string }>([
+        DB.prepare("SELECT object_key FROM assets WHERE id=?").bind(id),
+        DB.prepare(
+          "INSERT INTO assets(id,object_key,sha256,content_type,size_bytes) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET object_key=excluded.object_key,size_bytes=excluded.size_bytes WHERE assets.sha256=excluded.sha256 AND assets.content_type=excluded.content_type RETURNING object_key",
+        ).bind(id, key, meta.data.sha256, meta.data.contentType, bytes.byteLength),
+      ]);
+      previousObjectKey = old!.results[0]?.object_key ?? null;
+      stored = updated!.results[0] ?? null;
+    } else {
+      stored = await DB.prepare(
+        "INSERT INTO assets(id,object_key,sha256,content_type,size_bytes) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET size_bytes=assets.size_bytes WHERE assets.sha256=excluded.sha256 AND assets.content_type=excluded.content_type RETURNING object_key",
+      )
+        .bind(id, key, meta.data.sha256, meta.data.contentType, bytes.byteLength)
+        .first<{ object_key: string }>();
+    }
+  } catch (err) {
+    // D1 write outcome is uncertain (COMMIT may have succeeded before the transport error).
+    // Only delete `key` if an independent read confirms no `assets` row references it.
+    try {
+      const committed = await DB.prepare("SELECT object_key FROM assets WHERE object_key=?")
+        .bind(key)
+        .first<{ object_key: string }>();
+      if (!committed) {
+        await deleteR2KeyWithRetry(ASSETS, key);
+      }
+    } catch {
+      // Cannot confirm D1 state; keep R2 object to prevent dangling DB references.
+    }
+    throw err;
+  }
+  if (!stored) {
+    await deleteR2KeyWithRetry(ASSETS, key);
     throw new WorkspaceError("VERSION_CONFLICT");
   }
-  const previous = old!.results[0];
-  if (previous) await ASSETS.delete(previous.object_key);
+  if (previousObjectKey && previousObjectKey !== stored.object_key) {
+    await deleteR2KeyWithRetry(ASSETS, previousObjectKey);
+  } else if (stored.object_key !== key) {
+    await deleteR2KeyWithRetry(ASSETS, key);
+  }
   return c.json({ committed: true });
 });
 app.get("/rpc/v1/assets/:id", async (c) => {
@@ -164,6 +258,20 @@ app.get("/rpc/v1/assets/:id", async (c) => {
   const row = await c.env.DB.prepare("SELECT " + columns + ",object_key FROM assets WHERE id=?")
     .bind(id)
     .first<AssetMeta & { object_key: string }>();
+  if (c.req.method === "HEAD") {
+    if (!row) throw new WorkspaceError("NOT_FOUND");
+    const healthy = await verifyR2Object(c.env.ASSETS, row.object_key, row.sizeBytes, row.sha256);
+    if (!healthy) {
+      c.header("X-Difu-Asset-State", "corrupt");
+      return c.body(null, 410);
+    }
+    return c.body(null, 200, {
+      "Content-Type": row.contentType,
+      "X-Difu-Sha256": row.sha256,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
+    });
+  }
   if (!row) {
     if (c.req.header("Accept") === "application/json") {
       const obj = await c.env.ASSETS.get(ephemeralKey(id));
