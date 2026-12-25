@@ -197,3 +197,79 @@ test("snapshot pages preserve binary order and reject a cursor spanning another 
   });
   assert.ok(!stale.ok && stale.code === "VERSION_CONFLICT");
 });
+
+test("folder cross-group move advertises folder-move-v1, cascades child bookmarks, and preserves bookmark_tags", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const req = (path: string, init: RequestInit = {}) =>
+    app.request("http://worker/rpc/v1/" + path, { ...init, headers: { ...headers, ...init.headers } }, env);
+  const meta = (await (await req("meta")).json()) as { capabilities: string[] };
+  assert.ok(meta.capabilities.includes("folder-move-v1"));
+
+  const rpc = async (command: StorageRpcRequest["command"]) => {
+    const res = await req("execute", {
+      method: "POST",
+      body: JSON.stringify({ protocolVersion: 1, command }),
+    });
+    const reply = StorageRpcResponse.parse(await res.json());
+    assert.ok(reply.ok, JSON.stringify(reply));
+    return reply.result.data;
+  };
+
+  const now = new Date().toISOString();
+  await rpc({
+    method: "upsertGroup",
+    args: { group: { id: "g1", name: "G1", sortKey: "a0", version: 1, displayStyleOverride: null }, expectedVersion: null },
+  });
+  await rpc({
+    method: "upsertGroup",
+    args: { group: { id: "g2", name: "G2", sortKey: "a1", version: 1, displayStyleOverride: null }, expectedVersion: null },
+  });
+  await rpc({
+    method: "upsertTag",
+    args: { tag: { id: "t1", name: "Pinned", version: 1 }, expectedVersion: null },
+  });
+  await rpc({
+    method: "upsertFolder",
+    args: { folder: { id: "f1", name: "Bundle", groupId: "g1", sortKey: "a0", version: 1 }, expectedVersion: null },
+  });
+  await rpc({
+    method: "createBookmark",
+    args: {
+      bookmark: {
+        id: "b1",
+        url: "https://bundle.example/",
+        title: "Inside Bundle",
+        summary: "",
+        iconAsset: null,
+        groupId: "g1",
+        folderId: "f1",
+        tagIds: ["t1"],
+        sortKey: "a0",
+        clickCount: 0,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+  });
+
+  await rpc({
+    method: "upsertFolder",
+    args: { folder: { id: "f1", name: "Bundle", groupId: "g2", sortKey: "a0", version: 1 }, expectedVersion: 1 },
+  });
+
+  const list = (await rpc({
+    method: "listBookmarks",
+    args: { groupId: "g2", folderId: "f1", tagId: "t1" },
+  })) as { items: Array<{ id: string; groupId: string; folderId: string; version: number; tagIds: string[] }> };
+  assert.equal(list.items.length, 1);
+  assert.equal(list.items[0]!.id, "b1");
+  assert.equal(list.items[0]!.groupId, "g2");
+  assert.equal(list.items[0]!.folderId, "f1");
+  assert.equal(list.items[0]!.version, 2);
+  assert.deepEqual(list.items[0]!.tagIds, ["t1"]);
+  const tagLinks = sqlite.prepare("SELECT bookmark_id, tag_id FROM bookmark_tags").all().map((r) => ({ ...r }));
+  assert.deepEqual(tagLinks, [{ bookmark_id: "b1", tag_id: "t1" }]);
+});

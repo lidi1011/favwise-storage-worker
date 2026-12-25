@@ -45,7 +45,15 @@ app.get("/rpc/v1/meta", async (c) => {
   return c.json({
     protocolVersion: 1,
     schemaVersion: results[tables.length]!.results[0]!.n,
-    capabilities: ["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2"],
+    capabilities: [
+      "bookmarks",
+      "assets",
+      "batch",
+      "migration-v1",
+      "json-assets-v1",
+      "preferences-v2",
+      "folder-move-v1",
+    ],
     storageStats: Object.fromEntries(tables.map((t, i) => [t, results[i]!.results[0]!.n])),
   });
 });

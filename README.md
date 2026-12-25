@@ -4,10 +4,10 @@
 
 Self-hosted Cloudflare Worker storage backend for [Favwise](https://favwise.com) Pro **compute-storage separation (BYOS)**.
 
-All of your bookmarks, groups, folders, tags, custom themes, and workspace preferences live in your own **Cloudflare D1** database, and uploaded icons / wallpaper images live in your own private **Cloudflare R2** bucket. Favwise retains only account authentication, billing, AI proxy, and your encrypted Worker credentials.
-
+- **Active storage**: Once switched to **Your Cloudflare**, all live reads and writes for bookmarks, groups, folders, tags, custom themes, workspace preferences, uploaded icons, wallpaper images, and ephemeral AI plan JSON assets go directly to your own **Cloudflare D1** database and **R2** bucket. Favwise hosts account authentication, billing, AI proxy, and encrypted Worker credentials.
+- **Pre-migration copy**: Migration copies records and assets to the destination and verifies checksums before switching `activeBackend` without automatically purging the pre-migration snapshot from the previous backend.
 - **1 Worker = 1 Favwise account**: use a dedicated Worker, D1 database, R2 bucket, and secret per account.
-- **Zero lock-in**: migrate bidirectionally (`default <-> cloudflare`) anytime. Even if Pro expires, you keep read-only browsing, full JSON/HTML export, and one-click migration back.
+- **Zero lock-in**: migrate bidirectionally (`default <-> cloudflare`) anytime. Even if Pro expires, browser sessions keep read-only browsing, full JSON/HTML export, and one-click migration back.
 - **Full docs**: https://favwise.com/docs/cloudflare (Agent Markdown: https://favwise.com/docs/cloudflare.md · Agent Skill: https://favwise.com/skill.md)
 
 ---
@@ -16,7 +16,7 @@ All of your bookmarks, groups, folders, tags, custom themes, and workspace prefe
 
 Click the **Deploy to Cloudflare** button above. Cloudflare automatically provisions a dedicated D1 database (`DB`) and R2 bucket (`ASSETS`) and prompts you to set `STORAGE_WORKER_SECRET` (generate a 32-byte hex secret with `openssl rand -hex 32` and save it in your password manager).
 
-Once deployed, open **https://favwise.com/settings?tab=storage**, paste your Worker HTTPS URL and `STORAGE_WORKER_SECRET`, click **Test handshake** → **Save connection** → **Migrate to Cloudflare**.
+Once deployed, open **https://favwise.com/settings?tab=storage**, paste your Worker HTTPS URL and `STORAGE_WORKER_SECRET`, click **Test handshake** -> **Save connection** -> **Migrate to Cloudflare**.
 
 ---
 
@@ -84,28 +84,22 @@ curl -fsS \
   "https://favwise-storage.<your-subdomain>.workers.dev/rpc/v1/meta"
 ```
 
-Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2"]`.
+Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2", "folder-move-v1"]`.
 
 Then connect and migrate inside your browser at **https://favwise.com/settings?tab=storage**.
 
 ---
 
-## Upgrading an Existing Worker
+## Upgrading, Secret Rotation & Moving Back
 
-If Favwise reports `409 WORKER_UPGRADE_REQUIRED` (for example when enabling `preferences-v2` features such as auto locale or custom gradients):
+See the authoritative maintenance procedures in **https://favwise.com/docs/cloudflare.md** (Section 5):
 
-```bash
-git pull --ff-only
-npm install
-npx wrangler deploy --config wrangler.local.jsonc
-```
-
-Verify `GET /rpc/v1/meta` lists `json-assets-v1` and `preferences-v2`.
-
-## Secret Rotation & Moving Back
-
-- **Rotate secret**: Run `npx wrangler secret put STORAGE_WORKER_SECRET --config wrangler.local.jsonc`, then save the new secret in **https://favwise.com/settings?tab=storage** (leave the URL blank to keep your existing endpoint).
-- **Replace URL or stop using BYOS**: Always click **Move back to system storage** in Favwise first before removing or replacing the Worker URL.
+- **Upgrade existing Worker** (`409 WORKER_UPGRADE_REQUIRED` for `preferences-v2` / `folder-move-v1` or async batch-organize `json-assets-v1`):
+  - **Standalone CLI**: `git pull --ff-only && npm install && npx wrangler deploy --config wrangler.local.jsonc` (prepend `NODE_USE_ENV_PROXY=1` if behind a proxy).
+  - **Legacy monorepo CLI** (`apps/storage-worker/wrangler.local.jsonc`): clone this repo, preserve your existing Worker `name`, D1 `database_id`, and R2 `bucket_name` in root `wrangler.local.jsonc` with `"build": { "command": "npm run build" }`, then deploy.
+  - **One-Click Deploy**: sync your GitHub fork with upstream `lidi1011/favwise-storage-worker` so Cloudflare redeploys the existing Worker in place — do not create a second empty Worker.
+- **Rotate secret**: Open and keep **https://favwise.com/settings?tab=storage** open first (confirm **Ready** and back up the old secret), run `npx wrangler secret put STORAGE_WORKER_SECRET --config wrangler.local.jsonc` (and update local `.dev.vars` if present), then test and save the new secret in the open Settings tab. If saving fails, restore the old secret with `wrangler secret put`.
+- **Move back / retire Worker**: Click **Move back to system storage**, wait for migration to finish (**System storage** active and **Ready**), verify data loads, and only then remove the connection or delete Cloudflare resources.
 
 ## Storage Protocol v1
 

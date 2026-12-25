@@ -26,10 +26,16 @@ export class WorkspaceError extends Error {
     super(code);
   }
 }
+export function nextSafeVersion(current: number): number {
+  if (!Number.isSafeInteger(current) || current < 0 || current >= Number.MAX_SAFE_INTEGER) {
+    throw new WorkspaceError("INVALID_COMMAND");
+  }
+  return current + 1;
+}
 export function expected(row: { version: number } | undefined, value: number | null) {
   if (!row && value !== null) throw new WorkspaceError("NOT_FOUND");
   if ((row?.version ?? null) !== value) throw new WorkspaceError("VERSION_CONFLICT");
-  return (value ?? 0) + 1;
+  return nextSafeVersion(value ?? 0);
 }
 function required<T>(row: T | undefined) {
   if (!row) throw new WorkspaceError("NOT_FOUND");
@@ -99,9 +105,12 @@ export class WorkspaceDraft {
     const siblings = rows.filter((r) => r !== exclude);
     const resolved = resolveSortKey(siblings, key);
     for (const { item, sortKey } of resolved.rebalanced) {
+      if (item.sortKey !== sortKey) nextSafeVersion(item.version);
+    }
+    for (const { item, sortKey } of resolved.rebalanced) {
       if (item.sortKey === sortKey) continue;
       item.sortKey = sortKey;
-      item.version++;
+      item.version = nextSafeVersion(item.version);
       if ("updatedAt" in item && typeof item.updatedAt === "string") {
         item.updatedAt = this.timestamp;
       }
@@ -124,20 +133,29 @@ export class WorkspaceDraft {
   folder(f: Folder, version: number | null) {
     const rows = this.data.folders,
       old = rows.find((x) => x.id === f.id);
-    if (!this.data.groups.some((g) => g.id === f.groupId) || (old && old.groupId !== f.groupId))
+    if (!this.data.groups.some((g) => g.id === f.groupId))
       throw new WorkspaceError("INVALID_COMMAND");
     const nextVersion = expected(old, version);
+    const movingGroup = Boolean(old && old.groupId !== f.groupId);
+    const movedChildren = movingGroup ? this.data.bookmarks.filter((b) => b.folderId === f.id) : [];
+    for (const b of movedChildren) nextSafeVersion(b.version);
     const siblings: Array<Folder | Bookmark> = [
       ...rows.filter((x) => x.groupId === f.groupId),
       ...this.data.bookmarks.filter((x) => x.groupId === f.groupId && !x.folderId),
     ];
+    const sortKey =
+      !movingGroup && old?.sortKey === f.sortKey && isValidSortKey(f.sortKey)
+        ? f.sortKey
+        : this.assignKey(siblings, old, f.sortKey);
+    for (const b of movedChildren) {
+      b.groupId = f.groupId;
+      b.version = nextSafeVersion(b.version);
+      b.updatedAt = this.timestamp;
+    }
     return upsert(rows, {
       ...f,
       version: nextVersion,
-      sortKey:
-        old?.sortKey === f.sortKey && isValidSortKey(f.sortKey)
-          ? f.sortKey
-          : this.assignKey(siblings, old, f.sortKey),
+      sortKey,
     });
   }
   tag(t: Tag, version: number | null) {
@@ -241,17 +259,23 @@ export class WorkspaceDraft {
         const folderIndex = d.folders.findIndex((r) => r.id === id);
         const folder = d.folders[folderIndex];
         expected(folder, expectedVersion);
-        d.folders.splice(folderIndex, 1);
         const children = d.bookmarks.filter((b) => b.folderId === id);
         const topLevelSiblings: Array<Folder | Bookmark> = [
-          ...d.folders.filter((f) => f.groupId === folder!.groupId),
+          ...d.folders.filter((f) => f.groupId === folder!.groupId && f.id !== id),
           ...d.bookmarks.filter((b) => b.groupId === folder!.groupId && b.folderId === null),
         ];
         const plan = planDissolveFolderSortKeys(folder!.sortKey, children, topLevelSiblings);
         for (const { item, sortKey } of plan.rebalanced) {
+          if (item.sortKey !== sortKey) nextSafeVersion(item.version);
+        }
+        for (const { item } of plan.moved) {
+          nextSafeVersion(item.version);
+        }
+        d.folders.splice(folderIndex, 1);
+        for (const { item, sortKey } of plan.rebalanced) {
           if (item.sortKey === sortKey) continue;
           item.sortKey = sortKey;
-          item.version++;
+          item.version = nextSafeVersion(item.version);
           if ("updatedAt" in item) {
             item.updatedAt = this.timestamp;
           }
@@ -259,7 +283,7 @@ export class WorkspaceDraft {
         for (const { item, sortKey } of plan.moved) {
           item.folderId = null;
           item.sortKey = sortKey;
-          item.version++;
+          item.version = nextSafeVersion(item.version);
           item.updatedAt = this.timestamp;
         }
         return;
@@ -277,19 +301,26 @@ export class WorkspaceDraft {
           rows.find((r) => r.id === id),
           expectedVersion,
         );
+        const affected =
+          c.method === "deleteGroup"
+            ? d.bookmarks.filter((b) => b.groupId === id)
+            : c.method === "deleteTag"
+              ? d.bookmarks.filter((b) => b.tagIds.includes(id))
+              : [];
+        for (const b of affected) nextSafeVersion(b.version);
         rows.splice(
           rows.findIndex((r) => r.id === id),
           1,
         );
         if (c.method === "deleteGroup") d.folders = d.folders.filter((f) => f.groupId !== id);
-        for (const b of d.bookmarks) {
-          if (c.method === "deleteGroup" && b.groupId === id) {
+        for (const b of affected) {
+          if (c.method === "deleteGroup") {
             b.groupId = null;
             b.folderId = null;
-          } else if (c.method === "deleteTag" && b.tagIds.includes(id))
+          } else if (c.method === "deleteTag") {
             b.tagIds = b.tagIds.filter((t) => t !== id);
-          else continue;
-          b.version++;
+          }
+          b.version = nextSafeVersion(b.version);
           b.updatedAt = this.timestamp;
         }
         return;
