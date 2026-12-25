@@ -273,3 +273,85 @@ test("folder cross-group move advertises folder-move-v1, cascades child bookmark
   const tagLinks = sqlite.prepare("SELECT bookmark_id, tag_id FROM bookmark_tags").all().map((r) => ({ ...r }));
   assert.deepEqual(tagLinks, [{ bookmark_id: "b1", tag_id: "t1" }]);
 });
+
+test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, and LAN hostname URLs", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const meta = (await (
+    await app.request("http://worker/rpc/v1/meta", { headers }, env)
+  ).json()) as { capabilities: string[] };
+  assert.ok(meta.capabilities.includes("bookmark-url-v2"));
+  const rpc = async (command: StorageRpcRequest["command"]) => {
+    const res = await app.request(
+      "http://worker/rpc/v1/execute",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ protocolVersion: 1, command }),
+      },
+      env,
+    );
+    const reply = StorageRpcResponse.parse(await res.json());
+    return reply;
+  };
+
+  const now = new Date().toISOString();
+  const targets = [
+    { id: "bm-localhost", url: "http://localhost:8780/", title: "Localhost", sortKey: "a0" },
+    { id: "bm-lan", url: "http://192.168.100.1/cgi-bin/luci/", title: "Router", sortKey: "a1" },
+    { id: "bm-pub-ip", url: "https://67.230.163.22:1478/ui", title: "VPS", sortKey: "a2" },
+    { id: "bm-ipv6", url: "http://[::1]:3000/", title: "IPv6", sortKey: "a3" },
+    { id: "bm-nas", url: "http://nas:5000/", title: "NAS", sortKey: "a4" },
+  ];
+  for (const item of targets) {
+    const created = await rpc({
+      method: "createBookmark",
+      args: {
+        bookmark: {
+          ...item,
+          summary: "",
+          iconAsset: null,
+          groupId: null,
+          folderId: null,
+          tagIds: [],
+          clickCount: 0,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    });
+    assert.ok(created.ok, `expected createBookmark ok for ${item.url}: ${JSON.stringify(created)}`);
+  }
+
+  const bad = await rpc({
+    method: "createBookmark",
+    args: {
+      bookmark: {
+        id: "bm-bad",
+        url: "http://2130706433/",
+        title: "Bad",
+        summary: "",
+        iconAsset: null,
+        groupId: null,
+        folderId: null,
+        tagIds: [],
+        sortKey: "a5",
+        clickCount: 0,
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+  });
+  assert.equal(bad.ok, false);
+  if (!bad.ok) assert.equal(bad.code, "INVALID_COMMAND");
+
+  const list = await rpc({ method: "listBookmarks", args: {} });
+  assert.ok(list.ok && list.result.method === "listBookmarks");
+  assert.deepEqual(
+    list.result.data.items.map((b) => b.url),
+    targets.map((t) => t.url),
+  );
+});

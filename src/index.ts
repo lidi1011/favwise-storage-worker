@@ -53,6 +53,7 @@ app.get("/rpc/v1/meta", async (c) => {
       "json-assets-v1",
       "preferences-v2",
       "folder-move-v1",
+      "bookmark-url-v2",
     ],
     storageStats: Object.fromEntries(tables.map((t, i) => [t, results[i]!.results[0]!.n])),
   });

@@ -40,8 +40,202 @@ export type Group = z.infer<typeof Group>;
 export const Folder = z.strictObject({ ...ordered, name, groupId: Id });
 export type Folder = z.infer<typeof Folder>;
 
+const STRICT_IPV4_RE =
+  /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]\d|\d)){3}$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const VALID_PORT_RE = /^[1-9]\d{0,4}$/;
+const NON_PUBLIC_HOST_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".home.arpa",
+  ".lan",
+  ".localdomain",
+] as const;
+
+export function isStrictIpv4(host: string): boolean {
+  return STRICT_IPV4_RE.test(host);
+}
+
+export function isLocalOrNonPublicHost(host: string): boolean {
+  const normalized = host.replace(/\.+$/, "").toLowerCase();
+  if (!normalized || normalized === "localhost" || !normalized.includes(".")) return true;
+  return NON_PUBLIC_HOST_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
+}
+
+function isPublicIpv4(ip: string): boolean {
+  if (!STRICT_IPV4_RE.test(ip)) return false;
+  const parts = ip.split(".").map(Number);
+  const [a, b, c, d] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 168 && b === 63 && c === 129 && d === 16) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return true;
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  const lower = ip.toLowerCase();
+  const dbl = lower.indexOf("::");
+  if (dbl !== -1 && lower.indexOf("::", dbl + 2) !== -1) return null;
+  const left = dbl === -1 ? lower.split(":") : dbl === 0 ? [] : lower.slice(0, dbl).split(":");
+  const right = dbl === -1 || dbl + 2 === lower.length ? [] : lower.slice(dbl + 2).split(":");
+  const missing = 8 - (left.length + right.length);
+  if (dbl === -1 ? missing !== 0 : missing < 1) return null;
+  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    nums.push(Number.parseInt(part, 16));
+  }
+  return nums;
+}
+
+function isPublicIpv6(ip: string): boolean {
+  const parts = parseIpv6Hextets(ip);
+  if (!parts) return false;
+  const p0 = parts[0]!;
+  const p1 = parts[1]!;
+  if ((p0 & 0xe000) !== 0x2000) return false;
+  if (
+    p0 === 0x2001 &&
+    (p1 === 0x0000 || p1 === 0x0db8 || (p1 & 0xfff0) === 0x0010 || (p1 & 0xfff0) === 0x0020)
+  ) {
+    return false;
+  }
+  if (p0 === 0x2002 || p0 === 0x3ffe) return false;
+  return true;
+}
+
+export function isValidBookmarkUrl(value: string): boolean {
+  if (!value || value.length > 4096 || /[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  const schemeMatch = /^https?:\/\//i.exec(value);
+  if (!schemeMatch) return false;
+  const rest = value.slice(schemeMatch[0].length);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (!authority || authority.includes("\\")) return false;
+  const atIndex = authority.lastIndexOf("@");
+  const hostPort = atIndex === -1 ? authority : authority.slice(atIndex + 1);
+  if (!hostPort) return false;
+
+  let rawHost: string;
+  let rawPort: string | undefined;
+  if (hostPort.startsWith("[")) {
+    const close = hostPort.indexOf("]");
+    if (close === -1) return false;
+    rawHost = hostPort.slice(0, close + 1);
+    const tail = hostPort.slice(close + 1);
+    if (tail.length > 0) {
+      if (!tail.startsWith(":")) return false;
+      rawPort = tail.slice(1);
+    }
+  } else {
+    const colon = hostPort.indexOf(":");
+    if (colon !== -1) {
+      if (hostPort.indexOf(":", colon + 1) !== -1) return false;
+      rawHost = hostPort.slice(0, colon);
+      rawPort = hostPort.slice(colon + 1);
+    } else {
+      rawHost = hostPort;
+    }
+  }
+  if (!rawHost || rawHost.includes("%")) return false;
+  if (rawPort !== undefined) {
+    if (!VALID_PORT_RE.test(rawPort)) return false;
+    const portNum = Number(rawPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname;
+  if (!hostname) return false;
+
+  if (rawHost.startsWith("[")) {
+    if (!rawHost.endsWith("]") || !hostname.startsWith("[") || !hostname.endsWith("]")) return false;
+    const inner = rawHost.slice(1, -1);
+    if (!inner || !/^[0-9a-fA-F:.]+$/.test(inner)) return false;
+    if (inner.includes(".")) {
+      const lastColon = inner.lastIndexOf(":");
+      if (lastColon === -1 || !isStrictIpv4(inner.slice(lastColon + 1))) return false;
+    }
+    return true;
+  }
+  if (hostname.startsWith("[")) return false;
+
+  // Reject WHATWG URL silent normalization of integer/hex/octal/shorthand/trailing-dot IPv4 forms.
+  if (isStrictIpv4(hostname)) return rawHost === hostname;
+  if (isStrictIpv4(rawHost)) return false;
+
+  if (hostname.length > 253) return false;
+  if (rawHost.startsWith(".") || rawHost.endsWith(".") || rawHost.includes("..")) return false;
+  if (hostname.startsWith(".") || hostname.endsWith(".") || hostname.includes("..")) return false;
+  const labels = hostname.split(".");
+  for (const label of labels) {
+    if (!DNS_LABEL_RE.test(label)) return false;
+  }
+  const lastLabel = labels[labels.length - 1]!;
+  if (/^\d+$/.test(lastLabel)) return false;
+  return true;
+}
+
+export const BookmarkUrl = z.string().max(4096).refine(isValidBookmarkUrl, "Use a valid HTTP or HTTPS URL");
+
+const legacyHttpUrl = z.httpUrl();
+
+/** Matches URLs accepted by pre-bookmark-url-v2 Workers and legacy z.httpUrl() records. */
+export function isLegacyWorkerBookmarkUrl(value: string): boolean {
+  return legacyHttpUrl.safeParse(value).success;
+}
+
+/**
+ * Persisted bookmark URL schema: admits strict BookmarkUrl plus legacy z.httpUrl() records
+ * so existing workspaces, exports, backups, and migrations never break on historical rows.
+ * New writes and user-supplied inputs must validate against strict BookmarkUrl.
+ */
+export const StoredBookmarkUrl = z
+  .string()
+  .refine(
+    (value) => isValidBookmarkUrl(value) || isLegacyWorkerBookmarkUrl(value),
+    "Use a valid HTTP or HTTPS URL",
+  );
+
+export function isPublicFetchableBookmarkUrl(value: string): boolean {
+  if (!isValidBookmarkUrl(value)) return false;
+  const parsed = new URL(value);
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+  const host = parsed.hostname;
+  if (isStrictIpv4(host)) return isPublicIpv4(host);
+  if (host.startsWith("[") && host.endsWith("]")) return isPublicIpv6(host.slice(1, -1));
+  return !isLocalOrNonPublicHost(host);
+}
+
+export function isIconHorseEligibleUrl(value: string): boolean {
+  if (!isPublicFetchableBookmarkUrl(value)) return false;
+  const host = new URL(value).hostname;
+  return !isStrictIpv4(host) && !host.startsWith("[");
+}
+
+/** Auto-preview skips all IPv4/IPv6 literals (including public IPs), local/LAN hosts, and plain HTTP. */
+export function isAutoPreviewBookmarkUrl(value: string): boolean {
+  return isIconHorseEligibleUrl(value);
+}
+
 export const Bookmark = z.strictObject({
-  ...ordered, url: z.httpUrl(), title: name, summary: z.string().max(2048),
+  ...ordered, url: StoredBookmarkUrl, title: name, summary: z.string().max(2048),
   iconAsset: Id.nullable(), groupId: Id.nullable(), folderId: Id.nullable(),
   tagIds: z.array(Id).refine(ids=>new Set(ids).size===ids.length), clickCount: z.int().nonnegative(),
   createdAt: IsoTimestamp, updatedAt: IsoTimestamp,
