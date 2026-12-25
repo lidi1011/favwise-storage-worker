@@ -52,6 +52,7 @@ app.get("/rpc/v1/meta", async (c) => {
       "migration-v1",
       "json-assets-v1",
       "preferences-v2",
+      "preferences-v3",
       "folder-move-v1",
       "bookmark-url-v2",
     ],

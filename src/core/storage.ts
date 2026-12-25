@@ -76,6 +76,36 @@ const storageCommand = z.discriminatedUnion("method", [
 ]);
 export const StorageRpcRequest = z.strictObject({ protocolVersion: z.literal(protocolVersion), command: storageCommand });
 export type StorageRpcRequest = z.infer<typeof StorageRpcRequest>;
+export type BatchPlanOperation = Extract<
+  StorageRpcRequest["command"],
+  { method: "applyBatchPlan" }
+>["args"]["operations"][number];
+
+/**
+ * Canonical receipt serialization for applyBatchPlan idempotency digests.
+ * Strips default `dockLabelStyle: "pill"` on `setPreferences` operations so
+ * retries of pre-preferences-v3 batches match their stored receipt digest
+ * while explicit `"bare"` remains distinct.
+ */
+export function serializeBatchOperationsForReceipt(
+  operations: ReadonlyArray<BatchPlanOperation>,
+): string {
+  return JSON.stringify(
+    operations.map((op) => {
+      if (op.method !== "setPreferences" || op.args.preferences.dockLabelStyle !== "pill") {
+        return op;
+      }
+      const { dockLabelStyle: _omit, ...legacyPreferences } = op.args.preferences;
+      return {
+        ...op,
+        args: {
+          ...op.args,
+          preferences: legacyPreferences,
+        },
+      };
+    }),
+  );
+}
 function result<const M extends string, T extends z.ZodType>(method: M, data: T) {
   return z.strictObject({ method: z.literal(method), data });
 }

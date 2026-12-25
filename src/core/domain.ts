@@ -269,6 +269,8 @@ export const CustomGradient = z.strictObject({
 export type CustomGradient = z.infer<typeof CustomGradient>;
 export const LocalePreference = z.enum(["auto", "zh-CN", "en"]);
 export type LocalePreference = z.infer<typeof LocalePreference>;
+export const DockLabelStyle = z.enum(["pill", "bare"]);
+export type DockLabelStyle = z.infer<typeof DockLabelStyle>;
 export const Wallpaper = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("none") }),
   z.strictObject({
@@ -334,6 +336,7 @@ export const builtInGradientWallpapers: ReadonlyArray<{
 export const UserPreferences = z.strictObject({
   version: Version, locale: LocalePreference, displayStyle: DisplayStyle,
   groupLayout: z.preprocess((v) => (v === "top" ? "left" : v), z.enum(["left", "right"])),
+  dockLabelStyle: DockLabelStyle.default("pill"),
   themeId: Id, showSearch: z.boolean(),
   openInNewTab: z.boolean(),
   iconSize: z.int().min(48).max(84).default(64),

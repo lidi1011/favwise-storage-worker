@@ -1,5 +1,6 @@
 import {
   builtInThemes,
+  serializeBatchOperationsForReceipt,
   WorkspaceDraft,
   WorkspaceError,
   type WorkspaceData,
@@ -96,6 +97,23 @@ const order: Record<Table, string> = {
   user_preferences: "id",
 };
 const select = (table: Table) => "SELECT doc FROM " + table + " ORDER BY " + order[table];
+function serializePreferencesDoc(prefs: NonNullable<WorkspaceData["preferences"]>): string {
+  if (prefs.dockLabelStyle === "pill") {
+    const { dockLabelStyle: _omit, ...legacy } = prefs;
+    return JSON.stringify(legacy);
+  }
+  return JSON.stringify(prefs);
+}
+
+function formatPreferencesForWire(raw: string): NonNullable<WorkspaceData["preferences"]> {
+  const parsed = JSON.parse(raw) as NonNullable<WorkspaceData["preferences"]> & { dockLabelStyle?: string };
+  if (parsed.dockLabelStyle === "pill") {
+    const { dockLabelStyle: _omit, ...legacy } = parsed;
+    return legacy as NonNullable<WorkspaceData["preferences"]>;
+  }
+  return parsed;
+}
+
 export async function readWorkspace(db: Database) {
   const tables = ["groups", "folders", "bookmarks", "tags", "themes", "user_preferences"] as const;
   const [groups, folders, bookmarks, tags, themes, prefs, meta] = await db.batch<{ doc: string }>([
@@ -105,13 +123,14 @@ export async function readWorkspace(db: Database) {
   function rows<T>(result: { results: { doc: string }[] } | undefined): T[] {
     return result!.results.map((r) => JSON.parse(r.doc));
   }
+  const rawPrefs = prefs!.results[0]?.doc;
   const snapshot: WorkspaceData = {
     groups: rows(groups),
     folders: rows(folders),
     bookmarks: rows(bookmarks),
     tags: rows(tags),
     themes: rows(themes),
-    preferences: rows<NonNullable<WorkspaceData["preferences"]>>(prefs)[0] ?? null,
+    preferences: rawPrefs ? formatPreferencesForWire(rawPrefs) : null,
   };
   return { snapshot, revision: Number(meta!.results[0]!.doc) };
 }
@@ -127,7 +146,7 @@ const empty = (): WorkspaceData => ({
 function documents(data: WorkspaceData, table: Table): Map<string, string> {
   if (table === "themes") return new Map(data.themes.map((t) => [t.tokens.meta.id, JSON.stringify(t)]));
   if (table === "user_preferences")
-    return new Map(data.preferences ? [["preferences", JSON.stringify(data.preferences)]] : []);
+    return new Map(data.preferences ? [["preferences", serializePreferencesDoc(data.preferences)]] : []);
   return new Map(data[table].map((r) => [r.id, JSON.stringify(r)]));
 }
 async function persist(
@@ -329,7 +348,7 @@ async function exportPage(db: Database, args: Extract<Command, { method: "export
     throw new WorkspaceError("VERSION_CONFLICT");
   const data = empty();
   const prefs = meta!.results[0]!.doc;
-  if (args.offset === 0 && prefs) data.preferences = JSON.parse(prefs);
+  if (args.offset === 0 && prefs) data.preferences = formatPreferencesForWire(prefs);
   let count = 0;
   for (const r of records!.results) {
     if (r.doc === null) break;
@@ -385,8 +404,11 @@ export async function execute(db: Database, c: Command) {
         c.method === "listFolders" && c.args.groupId
           ? db.prepare("SELECT doc FROM folders WHERE group_id=? ORDER BY sort_key,id").bind(c.args.groupId)
           : db.prepare(select(table));
-      const rows = (await stmt.all<{ doc: string }>()).results.map((r) => JSON.parse(r.doc));
-      return c.method === "getPreferences" ? (rows[0] ?? null) : rows;
+      const rawRows = (await stmt.all<{ doc: string }>()).results;
+      if (c.method === "getPreferences") {
+        return rawRows[0] ? formatPreferencesForWire(rawRows[0].doc) : null;
+      }
+      return rawRows.map((r) => JSON.parse(r.doc));
     }
   }
   const committed = { committed: true };
@@ -434,7 +456,7 @@ export async function execute(db: Database, c: Command) {
       db.prepare("INSERT INTO batch_receipts VALUES(?,?)").bind(c.args.receipt.key, c.args.receipt.digest),
     );
   if (c.method === "applyBatchPlan") {
-    const hash = await sha256(JSON.stringify(c.args.operations)),
+    const hash = await sha256(serializeBatchOperationsForReceipt(c.args.operations)),
       key = c.args.idempotencyKey;
     const old = await db
       .prepare("SELECT digest FROM batch_receipts WHERE id=?")
@@ -457,7 +479,7 @@ export async function execute(db: Database, c: Command) {
       .prepare("SELECT digest FROM batch_receipts WHERE id=?")
       .bind(c.args.idempotencyKey)
       .first<{ digest: string }>();
-    if (receipt?.digest !== (await sha256(JSON.stringify(c.args.operations)))) throw e;
+    if (receipt?.digest !== (await sha256(serializeBatchOperationsForReceipt(c.args.operations)))) throw e;
   }
   return committed;
 }

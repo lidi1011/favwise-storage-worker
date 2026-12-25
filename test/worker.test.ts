@@ -359,6 +359,193 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
   );
 });
 
+test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const meta = (await (
+    await app.request("http://worker/rpc/v1/meta", { headers }, env)
+  ).json()) as { capabilities: string[] };
+  assert.ok(meta.capabilities.includes("preferences-v3"));
+
+  const rpc = async (command: StorageRpcRequest["command"]) => {
+    const res = await app.request(
+      "http://worker/rpc/v1/execute",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ protocolVersion: 1, command }),
+      },
+      env,
+    );
+    return StorageRpcResponse.parse(await res.json());
+  };
+
+  const saved = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: { ...defaultPreferences, dockLabelStyle: "bare" },
+      expectedVersion: null,
+    },
+  });
+  assert.ok(saved.ok);
+
+  const got = await rpc({ method: "getPreferences", args: {} });
+  assert.ok(got.ok && got.result.method === "getPreferences");
+  assert.equal(got.result.data?.dockLabelStyle, "bare");
+
+  const exported = await rpc({ method: "exportSnapshot", args: {} });
+  assert.ok(exported.ok && exported.result.method === "exportSnapshot");
+  assert.equal(exported.result.data.preferences?.dockLabelStyle, "bare");
+
+  // Reject invalid dockLabelStyle values at RPC validation boundary.
+  const badRes = await app.request(
+    "http://worker/rpc/v1/execute",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        protocolVersion: 1,
+        command: {
+          method: "setPreferences",
+          args: {
+            preferences: { ...defaultPreferences, dockLabelStyle: "solid" },
+            expectedVersion: 1,
+          },
+        },
+      }),
+    },
+    env,
+  );
+  assert.equal(badRes.status, 400);
+
+  // Finding 1 guard: default dockLabelStyle "pill" (or omitted by pre-v3 API) is omitted on wire
+  // across getPreferences, exportPage, exportSnapshot, and readWorkspace so pre-v3 strict APIs never 502.
+  const { dockLabelStyle: _omit, ...legacyPrefs } = defaultPreferences;
+  const legacyWriteRes = await app.request(
+    "http://worker/rpc/v1/execute",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        protocolVersion: 1,
+        command: {
+          method: "setPreferences",
+          args: { preferences: { ...legacyPrefs, displayStyle: "strip" }, expectedVersion: 1 },
+        },
+      }),
+    },
+    env,
+  );
+  assert.equal(legacyWriteRes.status, 200);
+  const rawCall = async (command: Record<string, unknown>) =>
+    (await (
+      await app.request(
+        "http://worker/rpc/v1/execute",
+        { method: "POST", headers, body: JSON.stringify({ protocolVersion: 1, command }) },
+        env,
+      )
+    ).json()) as { ok: boolean; result?: { data: unknown }; code?: string };
+
+  const rawGet = await rawCall({ method: "getPreferences", args: {} });
+  assert.equal(rawGet.ok, true);
+  assert.equal("dockLabelStyle" in (rawGet.result!.data as Record<string, unknown>), false);
+  const rawPage = await rawCall({ method: "exportPage", args: { offset: 0 } });
+  assert.equal(
+    "dockLabelStyle" in ((rawPage.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
+    false,
+  );
+  const rawSnap = await rawCall({ method: "exportSnapshot", args: {} });
+  assert.equal(
+    "dockLabelStyle" in ((rawSnap.result!.data as { preferences: Record<string, unknown> }).preferences),
+    false,
+  );
+  const rawRead = await rawCall({ method: "readWorkspace", args: {} });
+  assert.equal(
+    "dockLabelStyle" in ((rawRead.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
+    false,
+  );
+  // New v3 parser still sees dockLabelStyle === "pill" via Zod default.
+  const parsedGet = await rpc({ method: "getPreferences", args: {} });
+  assert.ok(parsedGet.ok && parsedGet.result.method === "getPreferences");
+  assert.equal(parsedGet.result.data?.dockLabelStyle, "pill");
+});
+
+test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt matches default pill retry and rejects bare", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  await app.request("http://worker/rpc/v1/meta", { headers }, env);
+
+  const { dockLabelStyle: _omit, ...legacyBase } = defaultPreferences;
+  const legacyOp = {
+    method: "setPreferences",
+    args: {
+      preferences: { ...legacyBase, displayStyle: "card" },
+      expectedVersion: null,
+    },
+  };
+  const legacyDigest = await sha256(JSON.stringify([legacyOp]));
+
+  // Seed persisted state & pre-v3 receipt as if the old Worker committed the batch and its HTTP reply was lost.
+  sqlite
+    .prepare("INSERT INTO user_preferences(id, doc) VALUES(?, ?)")
+    .run("preferences", JSON.stringify({ ...legacyBase, version: 1, displayStyle: "card" }));
+  sqlite.prepare("INSERT INTO batch_receipts(id, digest) VALUES(?, ?)").run("legacy-batch-key", legacyDigest);
+
+  const callRaw = async (operations: unknown[]) =>
+    StorageRpcResponse.parse(
+      await (
+        await app.request(
+          "http://worker/rpc/v1/execute",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              protocolVersion: 1,
+              command: {
+                method: "applyBatchPlan",
+                args: { idempotencyKey: "legacy-batch-key", operations },
+              },
+            }),
+          },
+          env,
+        )
+      ).json(),
+    );
+
+  // 1) Retrying the exact legacy payload (omitting dockLabelStyle) succeeds idempotently without re-executing.
+  const retryOmitted = await callRaw([legacyOp]);
+  assert.equal(retryOmitted.ok, true);
+
+  // 2) Retrying with explicit default dockLabelStyle: "pill" also matches the legacy receipt without bumping version.
+  const retryPill = await callRaw([
+    {
+      method: "setPreferences",
+      args: {
+        preferences: { ...defaultPreferences, displayStyle: "card", dockLabelStyle: "pill" },
+        expectedVersion: null,
+      },
+    },
+  ]);
+  assert.equal(retryPill.ok, true);
+  const storedRow = sqlite.prepare("SELECT doc FROM user_preferences WHERE id='preferences'").get() as { doc: string };
+  assert.equal(JSON.parse(storedRow.doc).version, 1, "idempotent replay must not re-execute mutation");
+
+  // 3) Changing dockLabelStyle to "bare" under the same idempotencyKey MUST fail with VERSION_CONFLICT.
+  const retryBare = await callRaw([
+    {
+      method: "setPreferences",
+      args: {
+        preferences: { ...defaultPreferences, displayStyle: "card", dockLabelStyle: "bare" },
+        expectedVersion: null,
+      },
+    },
+  ]);
+  assert.equal(retryBare.ok, false);
+  if (!retryBare.ok) assert.equal(retryBare.code, "VERSION_CONFLICT");
+});
+
 test("PUT /rpc/v1/assets/:id fast-path skips R2 writes, validates native sha256 without get readback, and handles concurrent races", async (t) => {
   const { env, sqlite, objects } = localBindings();
   t.after(() => sqlite.close());

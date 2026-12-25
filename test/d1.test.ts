@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getPlatformProxy } from "wrangler";
-import { defaultPreferences } from "../src/core/index.js";
+import { defaultPreferences, Snapshot } from "../src/core/index.js";
 import app from "../src/index.js";
 import { ensureSchema, execute, sha256, type Bindings } from "../src/database.js";
 
@@ -20,11 +20,16 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     preferences: defaultPreferences,
   };
   await execute(db, { method: "importData", args: { snapshot, expectedRevision: 0 } });
-  assert.deepEqual(await execute(db, { method: "exportPage", args: { offset: 0 } }), {
-    snapshot,
-    revision: 1,
-    nextOffset: null,
-  });
+  const exportedPage = (await execute(db, { method: "exportPage", args: { offset: 0 } })) as {
+    snapshot: { preferences: Record<string, unknown> | null };
+    revision: number;
+    nextOffset: number | null;
+  };
+  assert.equal("dockLabelStyle" in (exportedPage.snapshot.preferences ?? {}), false);
+  assert.deepEqual(
+    { ...exportedPage, snapshot: Snapshot.parse(exportedPage.snapshot) },
+    { snapshot, revision: 1, nextOffset: null },
+  );
 
   // Real D1 cross-group folder move: cascades child bookmarks and preserves bookmark_tags.
   const now = new Date().toISOString();
