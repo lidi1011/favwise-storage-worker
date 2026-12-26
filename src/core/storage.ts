@@ -99,29 +99,49 @@ export type BatchPlanOperation = Extract<
 
 /**
  * Canonical receipt serialization for applyBatchPlan idempotency digests.
- * Strips default `dockLabelStyle: "pill"` and empty `customWallpapers: []` on
- * `setPreferences` operations so retries of pre-preferences-v3/v4 batches match
- * their stored receipt digest while explicit non-default values remain distinct.
+ * Strips default `iconBg: null` and `iconScale: 100` on bookmark writes, and
+ * default `dockLabelStyle: "pill"`, empty `customWallpapers: []`, and default
+ * `textScale: "md"` on `setPreferences` operations so retries across upgrades
+ * match their stored receipt digest while explicit non-default values stay distinct.
  */
 export function serializeBatchOperationsForReceipt(
   operations: ReadonlyArray<BatchPlanOperation>,
 ): string {
   return JSON.stringify(
     operations.map((op) => {
-      if (op.method !== "setPreferences") return op;
-      const omitDock = op.args.preferences.dockLabelStyle === "pill";
-      const omitCustomWallpapers = op.args.preferences.customWallpapers.length === 0;
-      if (!omitDock && !omitCustomWallpapers) return op;
-      const legacyPreferences: Record<string, unknown> = { ...op.args.preferences };
-      if (omitDock) delete legacyPreferences.dockLabelStyle;
-      if (omitCustomWallpapers) delete legacyPreferences.customWallpapers;
-      return {
-        ...op,
-        args: {
-          ...op.args,
-          preferences: legacyPreferences,
-        },
-      };
+      if (op.method === "createBookmark" || op.method === "updateBookmark") {
+        const omitBg = op.args.bookmark.iconBg === null;
+        const omitScale = op.args.bookmark.iconScale === 100;
+        if (!omitBg && !omitScale) return op;
+        const legacyBookmark: Record<string, unknown> = { ...op.args.bookmark };
+        if (omitBg) delete legacyBookmark.iconBg;
+        if (omitScale) delete legacyBookmark.iconScale;
+        return {
+          ...op,
+          args: {
+            ...op.args,
+            bookmark: legacyBookmark,
+          },
+        };
+      }
+      if (op.method === "setPreferences") {
+        const omitDock = op.args.preferences.dockLabelStyle === "pill";
+        const omitCustomWallpapers = op.args.preferences.customWallpapers.length === 0;
+        const omitTextScale = op.args.preferences.textScale === "md";
+        if (!omitDock && !omitCustomWallpapers && !omitTextScale) return op;
+        const legacyPreferences: Record<string, unknown> = { ...op.args.preferences };
+        if (omitDock) delete legacyPreferences.dockLabelStyle;
+        if (omitCustomWallpapers) delete legacyPreferences.customWallpapers;
+        if (omitTextScale) delete legacyPreferences.textScale;
+        return {
+          ...op,
+          args: {
+            ...op.args,
+            preferences: legacyPreferences,
+          },
+        };
+      }
+      return op;
     }),
   );
 }

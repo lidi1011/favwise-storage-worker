@@ -52,6 +52,8 @@ test("negotiated private Worker, transactional RPC, receipts and verified object
     title: "A",
     tagIds: ["tag"],
     iconAsset: null,
+    iconBg: null,
+    iconScale: 100,
     folderId: null,
     groupId: "g",
     sortKey: "a0",
@@ -247,6 +249,8 @@ test("folder cross-group move advertises folder-move-v1, cascades child bookmark
         title: "Inside Bundle",
         summary: "",
         iconAsset: null,
+        iconBg: null,
+        iconScale: 100,
         groupId: "g1",
         folderId: "f1",
         tagIds: ["t1"],
@@ -316,6 +320,8 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
           ...item,
           summary: "",
           iconAsset: null,
+          iconBg: null,
+          iconScale: 100,
           groupId: null,
           folderId: null,
           tagIds: [],
@@ -338,6 +344,8 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
         title: "Bad",
         summary: "",
         iconAsset: null,
+        iconBg: null,
+        iconScale: 100,
         groupId: null,
         folderId: null,
         tagIds: [],
@@ -423,7 +431,7 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
 
   // Finding 1 guard: default dockLabelStyle "pill" and empty customWallpapers [] (or omitted by legacy API)
   // are omitted on wire across getPreferences, exportPage, exportSnapshot, and readWorkspace so pre-v3/v4 strict APIs never 502.
-  const { dockLabelStyle: _omit, customWallpapers: _omitCw, ...legacyPrefs } = defaultPreferences;
+  const { dockLabelStyle: _omit, customWallpapers: _omitCw, textScale: _omitTs, ...legacyPrefs } = defaultPreferences;
   const legacyWriteRes = await app.request(
     "http://worker/rpc/v1/execute",
     {
@@ -641,7 +649,7 @@ test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt 
   const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
   await app.request("http://worker/rpc/v1/meta", { headers }, env);
 
-  const { dockLabelStyle: _omit, customWallpapers: _omitCw, ...legacyBase } = defaultPreferences;
+  const { dockLabelStyle: _omit, customWallpapers: _omitCw, textScale: _omitTs, ...legacyBase } = defaultPreferences;
   const legacyOp = {
     method: "setPreferences",
     args: {
@@ -1075,6 +1083,8 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
       title: `Bookmark ${i}`,
       summary: i % 5 === 0 ? `Summary ${i}` : "",
       iconAsset: null,
+      iconBg: null,
+      iconScale: 100,
       groupId: folder ? folder.groupId : groups[i % groups.length]!.id,
       folderId: folder ? folder.id : null,
       tagIds: [tags[i % tags.length]!.id],
@@ -1363,6 +1373,8 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
     title: `Pad ${i} ${"t".repeat(200)}`,
     summary: "s".repeat(2000),
     iconAsset: null,
+    iconBg: null,
+    iconScale: 100,
     groupId: null,
     folderId: null,
     tagIds: [],
@@ -1389,13 +1401,24 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
       })
     ).ok,
   );
-  const capPage1 = await rpc({ method: "exportKeysetPage", args: {} });
-  assert.ok(capPage1.ok && capPage1.result.method === "exportKeysetPage");
-  const capPage1Bytes = Buffer.byteLength(JSON.stringify(capPage1.result.data.snapshot));
+  const capPage1Raw = (await (
+    await app.request(
+      "http://worker/rpc/v1/execute",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ protocolVersion: 1, command: { method: "exportKeysetPage", args: {} } }),
+      },
+      env,
+    )
+  ).json()) as { result: { data: { snapshot: unknown } } };
+  const capPage1Bytes = Buffer.byteLength(JSON.stringify(capPage1Raw.result.data.snapshot));
   assert.ok(
     capPage1Bytes <= 1048576,
-    `page 1 snapshot including preferences must stay <= 1 MiB, got ${capPage1Bytes} bytes`,
+    `page 1 wire snapshot including preferences must stay <= 1 MiB, got ${capPage1Bytes} bytes`,
   );
+  const capPage1 = StorageRpcResponse.parse(capPage1Raw);
+  assert.ok(capPage1.ok && capPage1.result.method === "exportKeysetPage");
   assert.ok(capPage1.result.data.nextCursor !== null, "remaining bookmarks must spill to page 2");
   const capPage2 = await rpc({
     method: "exportKeysetPage",
@@ -1407,4 +1430,121 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
     capPage1.result.data.snapshot.bookmarks.length + capPage2.result.data.snapshot.bookmarks.length,
     165,
   );
+});
+
+test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fields on disk/wire, and round-trips custom values", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const meta = (await (
+    await app.request("http://worker/rpc/v1/meta", { headers }, env)
+  ).json()) as { capabilities: string[] };
+  assert.ok(meta.capabilities.includes("bookmark-icon-style-v1"));
+  assert.ok(meta.capabilities.includes("preferences-v5"));
+
+  const rawCall = async (command: Record<string, unknown>) =>
+    (await (
+      await app.request(
+        "http://worker/rpc/v1/execute",
+        { method: "POST", headers, body: JSON.stringify({ protocolVersion: 1, command }) },
+        env,
+      )
+    ).json()) as { ok: boolean; result?: { data: unknown }; code?: string };
+
+  const now = new Date().toISOString();
+  const defBm = {
+    id: "bm-default-style",
+    url: "https://default.example/",
+    title: "Default",
+    summary: "",
+    iconAsset: null,
+    iconBg: null,
+    iconScale: 100,
+    groupId: null,
+    folderId: null,
+    tagIds: [],
+    sortKey: "a0",
+    clickCount: 0,
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const styledBm = {
+    ...defBm,
+    id: "bm-custom-style",
+    url: "https://styled.example/",
+    title: "Styled",
+    iconBg: "#B56565",
+    iconScale: 72,
+    sortKey: "a1",
+  };
+  assert.equal((await rawCall({ method: "createBookmark", args: { bookmark: defBm } })).ok, true);
+  assert.equal((await rawCall({ method: "createBookmark", args: { bookmark: styledBm } })).ok, true);
+  assert.equal(
+    (await rawCall({ method: "setPreferences", args: { preferences: defaultPreferences, expectedVersion: null } })).ok,
+    true,
+  );
+
+  // On-disk SQLite JSON omits default iconBg/iconScale and textScale: "md" (prevents old API 502)
+  const storedDefRow = JSON.parse(
+    (sqlite.prepare("SELECT doc FROM bookmarks WHERE id='bm-default-style'").get() as { doc: string }).doc,
+  ) as Record<string, unknown>;
+  assert.equal("iconBg" in storedDefRow, false);
+  assert.equal("iconScale" in storedDefRow, false);
+  const storedPrefRow = JSON.parse(
+    (sqlite.prepare("SELECT doc FROM user_preferences WHERE id='preferences'").get() as { doc: string }).doc,
+  ) as Record<string, unknown>;
+  assert.equal("textScale" in storedPrefRow, false);
+
+  // Wire omission verified across readWorkspace, exportPage, exportKeysetPage, listBookmarks, getBookmarksById, getPreferences
+  const checkBmPair = (items: Array<Record<string, unknown>>, label: string) => {
+    const d = items.find((b) => b.id === "bm-default-style")!;
+    const s = items.find((b) => b.id === "bm-custom-style")!;
+    assert.equal("iconBg" in d, false, `${label}: default iconBg must be omitted`);
+    assert.equal("iconScale" in d, false, `${label}: default iconScale must be omitted`);
+    assert.equal(s.iconBg, "#b56565", `${label}: custom iconBg must be normalized & retained`);
+    assert.equal(s.iconScale, 72, `${label}: custom iconScale must be retained`);
+  };
+  const rw = (await rawCall({ method: "readWorkspace", args: {} })).result!.data as {
+    snapshot: { bookmarks: Array<Record<string, unknown>>; preferences: Record<string, unknown> };
+  };
+  checkBmPair(rw.snapshot.bookmarks, "readWorkspace");
+  assert.equal("textScale" in rw.snapshot.preferences, false);
+
+  const ep = (await rawCall({ method: "exportPage", args: { offset: 0 } })).result!.data as {
+    snapshot: { bookmarks: Array<Record<string, unknown>>; preferences: Record<string, unknown> };
+  };
+  checkBmPair(ep.snapshot.bookmarks, "exportPage");
+  assert.equal("textScale" in ep.snapshot.preferences, false);
+
+  const kp = (await rawCall({ method: "exportKeysetPage", args: {} })).result!.data as {
+    snapshot: { bookmarks: Array<Record<string, unknown>>; preferences: Record<string, unknown> };
+  };
+  checkBmPair(kp.snapshot.bookmarks, "exportKeysetPage");
+  assert.equal("textScale" in kp.snapshot.preferences, false);
+
+  const lb = (await rawCall({ method: "listBookmarks", args: {} })).result!.data as {
+    items: Array<Record<string, unknown>>;
+  };
+  checkBmPair(lb.items, "listBookmarks");
+
+  const byId = (await rawCall({ method: "getBookmarksById", args: { ids: ["bm-default-style", "bm-custom-style"] } }))
+    .result!.data as Array<Record<string, unknown>>;
+  checkBmPair(byId, "getBookmarksById");
+
+  const gp = (await rawCall({ method: "getPreferences", args: {} })).result!.data as Record<string, unknown>;
+  assert.equal("textScale" in gp, false);
+
+  // Non-default textScale ("xl") persists and round-trips cleanly
+  assert.equal(
+    (
+      await rawCall({
+        method: "setPreferences",
+        args: { preferences: { ...defaultPreferences, textScale: "xl" }, expectedVersion: 1 },
+      })
+    ).ok,
+    true,
+  );
+  const gpXl = (await rawCall({ method: "getPreferences", args: {} })).result!.data as Record<string, unknown>;
+  assert.equal(gpXl.textScale, "xl");
 });

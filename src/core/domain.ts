@@ -234,9 +234,96 @@ export function isAutoPreviewBookmarkUrl(value: string): boolean {
   return isIconHorseEligibleUrl(value);
 }
 
+export const IconBg = z
+  .union([
+    z.literal("theme"),
+    z
+      .string()
+      .regex(/^#[0-9a-fA-F]{6}$/)
+      .transform((s) => s.toLowerCase()),
+  ])
+  .nullable()
+  .default(null);
+export type IconBg = z.infer<typeof IconBg>;
+export const IconScale = z.int().min(50).max(140).default(100);
+export type IconScale = z.infer<typeof IconScale>;
+
+export const builtInIconColors: ReadonlyArray<{
+  hex: string;
+  zh: string;
+  en: string;
+}> = [
+  { hex: "#ffffff", zh: "纯白", en: "Pure White" },
+  { hex: "#1e2430", zh: "深炭黑", en: "Charcoal" },
+  { hex: "#b56565", zh: "绯陶红", en: "Terracotta Red" },
+  { hex: "#be7060", zh: "砖红釉", en: "Brick Glaze" },
+  { hex: "#c4825c", zh: "暖陶橙", en: "Warm Clay" },
+  { hex: "#c9945d", zh: "杏仁橘", en: "Almond Ochre" },
+  { hex: "#bea05a", zh: "麦穗金", en: "Wheat Gold" },
+  { hex: "#989f68", zh: "橄榄苔", en: "Olive Moss" },
+  { hex: "#7c9670", zh: "鼠尾草", en: "Sage Green" },
+  { hex: "#64937c", zh: "松烟绿", en: "Pine Mist" },
+  { hex: "#5c908a", zh: "青瓷绿", en: "Celadon Teal" },
+  { hex: "#5d8ca0", zh: "海盐青", en: "Sea Salt Blue" },
+  { hex: "#6482ae", zh: "雾霾蓝", en: "Haze Blue" },
+  { hex: "#7176a8", zh: "暮光靛", en: "Twilight Indigo" },
+  { hex: "#8a76a2", zh: "丁香紫", en: "Lilac Mist" },
+  { hex: "#9f7295", zh: "烟灰莓", en: "Dusty Berry" },
+  { hex: "#b07587", zh: "豆沙粉", en: "Rose Bean" },
+  { hex: "#967e6d", zh: "暖咖棕", en: "Warm Mocha" },
+  { hex: "#757e8c", zh: "石板灰", en: "Slate Gray" },
+];
+
+export const morandiAutoIconColors: ReadonlyArray<string> = builtInIconColors
+  .slice(2)
+  .map((c) => c.hex);
+
+export function resolveAutoIconBg(seed: string): string {
+  const normalized = seed.trim().toLowerCase();
+  const bytes = new TextEncoder().encode(normalized);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i]!;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return morandiAutoIconColors[hash % morandiAutoIconColors.length]!;
+}
+
+const ICON_DARK_TEXT = "#1e2430";
+
+function srgbChannelLuminance(channel: number): number {
+  const s = channel / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+}
+
+function hexRelativeLuminance(hex: string): number | null {
+  const match = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!match) return null;
+  const raw = match[1]!;
+  const r = Number.parseInt(raw.slice(0, 2), 16);
+  const g = Number.parseInt(raw.slice(2, 4), 16);
+  const b = Number.parseInt(raw.slice(4, 6), 16);
+  return (
+    0.2126 * srgbChannelLuminance(r) +
+    0.7152 * srgbChannelLuminance(g) +
+    0.0722 * srgbChannelLuminance(b)
+  );
+}
+
+const ICON_DARK_TEXT_LUM = hexRelativeLuminance(ICON_DARK_TEXT)!;
+
+export function contrastIconText(hex: string): "#ffffff" | "#1e2430" {
+  const lum = hexRelativeLuminance(hex);
+  if (lum === null) return "#ffffff";
+  const crWhite = (1 + 0.05) / (lum + 0.05);
+  const crDark = (lum + 0.05) / (ICON_DARK_TEXT_LUM + 0.05);
+  return crWhite >= crDark ? "#ffffff" : ICON_DARK_TEXT;
+}
+
 export const Bookmark = z.strictObject({
   ...ordered, url: StoredBookmarkUrl, title: name, summary: z.string().max(2048),
-  iconAsset: Id.nullable(), groupId: Id.nullable(), folderId: Id.nullable(),
+  iconAsset: Id.nullable(), iconBg: IconBg, iconScale: IconScale,
+  groupId: Id.nullable(), folderId: Id.nullable(),
   tagIds: z.array(Id).refine(ids=>new Set(ids).size===ids.length), clickCount: z.int().nonnegative(),
   createdAt: IsoTimestamp, updatedAt: IsoTimestamp,
 }).refine(b => b.folderId === null || b.groupId !== null, "A folder belongs to a group");
@@ -348,6 +435,14 @@ export const LocalePreference = z.enum(["auto", "zh-CN", "en"]);
 export type LocalePreference = z.infer<typeof LocalePreference>;
 export const DockLabelStyle = z.enum(["pill", "bare"]);
 export type DockLabelStyle = z.infer<typeof DockLabelStyle>;
+export const TextScale = z.enum(["sm", "md", "lg", "xl"]);
+export type TextScale = z.infer<typeof TextScale>;
+export const textScaleFactors: Readonly<Record<TextScale, number>> = {
+  sm: 0.9,
+  md: 1,
+  lg: 1.12,
+  xl: 1.25,
+};
 export const Wallpaper = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("none") }),
   z.strictObject({
@@ -407,6 +502,7 @@ export const UserPreferences = z.strictObject({
   version: Version, locale: LocalePreference, displayStyle: DisplayStyle,
   groupLayout: z.preprocess((v) => (v === "top" ? "left" : v), z.enum(["left", "right"])),
   dockLabelStyle: DockLabelStyle.default("pill"),
+  textScale: TextScale.default("md"),
   themeId: Id, showSearch: z.boolean(),
   openInNewTab: z.boolean(),
   iconSize: z.int().min(48).max(84).default(64),

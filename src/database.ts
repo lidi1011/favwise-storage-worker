@@ -103,12 +103,16 @@ const order: Record<Table, string> = {
 };
 const select = (table: Table) => "SELECT doc FROM " + table + " ORDER BY " + order[table];
 function serializePreferencesDoc(prefs: NonNullable<WorkspaceData["preferences"]>): string {
-  const omitDock = prefs.dockLabelStyle === "pill";
-  const omitCustomWallpapers = Array.isArray(prefs.customWallpapers) && prefs.customWallpapers.length === 0;
-  if (!omitDock && !omitCustomWallpapers) return JSON.stringify(prefs);
+  const omitDock = prefs.dockLabelStyle === "pill" || prefs.dockLabelStyle === undefined;
+  const omitCustomWallpapers =
+    prefs.customWallpapers === undefined ||
+    (Array.isArray(prefs.customWallpapers) && prefs.customWallpapers.length === 0);
+  const omitTextScale = prefs.textScale === "md" || prefs.textScale === undefined;
+  if (!omitDock && !omitCustomWallpapers && !omitTextScale) return JSON.stringify(prefs);
   const legacy: Record<string, unknown> = { ...prefs };
   if (omitDock) delete legacy.dockLabelStyle;
   if (omitCustomWallpapers) delete legacy.customWallpapers;
+  if (omitTextScale) delete legacy.textScale;
   return JSON.stringify(legacy);
 }
 
@@ -116,14 +120,40 @@ function formatPreferencesForWire(raw: string): NonNullable<WorkspaceData["prefe
   const parsed = JSON.parse(raw) as NonNullable<WorkspaceData["preferences"]> & {
     dockLabelStyle?: string;
     customWallpapers?: unknown[];
+    textScale?: string;
   };
   const omitDock = parsed.dockLabelStyle === "pill";
   const omitCustomWallpapers = Array.isArray(parsed.customWallpapers) && parsed.customWallpapers.length === 0;
-  if (!omitDock && !omitCustomWallpapers) return parsed;
+  const omitTextScale = parsed.textScale === "md";
+  if (!omitDock && !omitCustomWallpapers && !omitTextScale) return parsed;
   const legacy: Record<string, unknown> = { ...parsed };
   if (omitDock) delete legacy.dockLabelStyle;
   if (omitCustomWallpapers) delete legacy.customWallpapers;
+  if (omitTextScale) delete legacy.textScale;
   return legacy as NonNullable<WorkspaceData["preferences"]>;
+}
+
+function serializeBookmarkDoc(
+  bookmark: Bookmark & { iconBg?: string | null; iconScale?: number },
+): string {
+  const omitBg = bookmark.iconBg === null || bookmark.iconBg === undefined;
+  const omitScale = bookmark.iconScale === 100 || bookmark.iconScale === undefined;
+  if (!omitBg && !omitScale) return JSON.stringify(bookmark);
+  const legacy: Record<string, unknown> = { ...bookmark };
+  if (omitBg) delete legacy.iconBg;
+  if (omitScale) delete legacy.iconScale;
+  return JSON.stringify(legacy);
+}
+
+function formatBookmarkForWire(raw: string): Bookmark {
+  const parsed = JSON.parse(raw) as Bookmark & { iconBg?: string | null; iconScale?: number };
+  const omitBg = parsed.iconBg === null;
+  const omitScale = parsed.iconScale === 100;
+  if (!omitBg && !omitScale) return parsed;
+  const legacy: Record<string, unknown> = { ...parsed };
+  if (omitBg) delete legacy.iconBg;
+  if (omitScale) delete legacy.iconScale;
+  return legacy as Bookmark;
 }
 
 export async function readWorkspace(db: Database) {
@@ -139,7 +169,7 @@ export async function readWorkspace(db: Database) {
   const snapshot: WorkspaceData = {
     groups: rows(groups),
     folders: rows(folders),
-    bookmarks: rows(bookmarks),
+    bookmarks: bookmarks!.results.map((r) => formatBookmarkForWire(r.doc)),
     tags: rows(tags),
     themes: rows(themes),
     preferences: rawPrefs ? formatPreferencesForWire(rawPrefs) : null,
@@ -159,6 +189,7 @@ function documents(data: WorkspaceData, table: Table): Map<string, string> {
   if (table === "themes") return new Map(data.themes.map((t) => [t.tokens.meta.id, JSON.stringify(t)]));
   if (table === "user_preferences")
     return new Map(data.preferences ? [["preferences", serializePreferencesDoc(data.preferences)]] : []);
+  if (table === "bookmarks") return new Map(data.bookmarks.map((r) => [r.id, serializeBookmarkDoc(r)]));
   return new Map(data[table].map((r) => [r.id, JSON.stringify(r)]));
 }
 async function persist(
@@ -334,7 +365,7 @@ async function listBookmarks(db: Database, q: Extract<Command, { method: "listBo
     .bind(...params, limit + 1, offset)
     .all<{ doc: string }>();
   return {
-    items: results.slice(0, limit).map((r) => JSON.parse(r.doc) as Bookmark),
+    items: results.slice(0, limit).map((r) => formatBookmarkForWire(r.doc)),
     nextCursor: results.length > limit ? String(offset + limit) : null,
   };
 }
@@ -382,7 +413,8 @@ async function exportPage(db: Database, args: Extract<Command, { method: "export
   let count = 0;
   for (const r of records!.results) {
     if (r.doc === null) break;
-    data[r.kind].push(JSON.parse(r.doc));
+    if (r.kind === "bookmarks") data.bookmarks.push(formatBookmarkForWire(r.doc));
+    else data[r.kind].push(JSON.parse(r.doc));
     count++;
   }
   return {
@@ -507,7 +539,8 @@ async function exportKeysetPage(
         hasMore = true;
         break;
       }
-      data[table].push(JSON.parse(r.doc));
+      if (table === "bookmarks") data.bookmarks.push(formatBookmarkForWire(r.doc));
+      else data[table].push(JSON.parse(r.doc));
       count++;
       totalBytes += rowBytes;
       lastCursor = { collection: table, key: r.sort_value!, id: r.id! };
@@ -583,7 +616,7 @@ export async function execute(db: Database, c: Command) {
           .prepare("SELECT doc FROM bookmarks WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id")
           .bind(JSON.stringify(c.args.ids))
           .all<{ doc: string }>()
-      ).results.map((r) => JSON.parse(r.doc));
+      ).results.map((r) => formatBookmarkForWire(r.doc));
     case "listBookmarks":
       return listBookmarks(db, c.args);
     case "listGroups":

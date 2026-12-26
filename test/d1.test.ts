@@ -27,6 +27,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   };
   assert.equal("dockLabelStyle" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.equal("customWallpapers" in (exportedPage.snapshot.preferences ?? {}), false);
+  assert.equal("textScale" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.deepEqual(
     { ...exportedPage, snapshot: Snapshot.parse(exportedPage.snapshot) },
     { snapshot, revision: 1, nextOffset: null },
@@ -55,6 +56,8 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
         title: "Guide 1",
         summary: "",
         iconAsset: null,
+        iconBg: null,
+        iconScale: 100,
         groupId: "g",
         folderId: "f1",
         tagIds: ["t1"],
@@ -188,6 +191,8 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     title: `D1 BM ${i}`,
     summary: "",
     iconAsset: null,
+    iconBg: null,
+    iconScale: 100,
     groupId: "g",
     folderId: null,
     tagIds: ["t1"],
@@ -301,4 +306,34 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     /INVALID_COMMAND/,
   );
   assert.equal(await execute(db, { method: "getRevision", args: {} }), revBeforeMax);
+
+  // Real D1 bookmark-icon-style-v1 & preferences-v5: default omission on wire + non-default round-trip
+  await execute(db, {
+    method: "createBookmark",
+    args: {
+      bookmark: {
+        ...bulkBookmarks[0]!,
+        id: "d1-bm-styled",
+        sortKey: "z1",
+        iconBg: "#6482ae",
+        iconScale: 70,
+      },
+    },
+  });
+  await execute(db, {
+    method: "setPreferences",
+    args: { preferences: { ...defaultPreferences, textScale: "lg" }, expectedVersion: 1 },
+  });
+  const d1ById = (await execute(db, {
+    method: "getBookmarksById",
+    args: { ids: ["d1-bm-000", "d1-bm-styled"] },
+  })) as Array<Record<string, unknown>>;
+  const d1Def = d1ById.find((b) => b.id === "d1-bm-000")!;
+  const d1Styled = d1ById.find((b) => b.id === "d1-bm-styled")!;
+  assert.equal("iconBg" in d1Def, false);
+  assert.equal("iconScale" in d1Def, false);
+  assert.equal(d1Styled.iconBg, "#6482ae");
+  assert.equal(d1Styled.iconScale, 70);
+  const d1Prefs = (await execute(db, { method: "getPreferences", args: {} })) as Record<string, unknown>;
+  assert.equal(d1Prefs.textScale, "lg");
 });
