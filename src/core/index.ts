@@ -1,4 +1,5 @@
 export * from "./domain.js";
+export { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 export * from "./sort-keys.js";
 export * from "./theme.js";
 export * from "./storage.js";

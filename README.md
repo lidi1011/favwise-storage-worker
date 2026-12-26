@@ -84,7 +84,7 @@ curl -fsS \
   "https://favwise-storage.<your-subdomain>.workers.dev/rpc/v1/meta"
 ```
 
-Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2", "preferences-v3", "preferences-v4", "folder-move-v1", "bookmark-url-v2"]`.
+Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2", "preferences-v3", "preferences-v4", "folder-move-v1", "bookmark-url-v2", "export-keyset-v1", "visit-fast-v1"]`.
 
 Then connect and migrate inside your browser at **https://favwise.com/settings?tab=storage**.
 

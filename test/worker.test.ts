@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   builtInThemes,
   defaultPreferences,
+  generateNKeysBetween,
   StorageRpcResponse,
   type StorageRpcRequest,
 } from "../src/core/index.js";
@@ -997,4 +998,413 @@ test("PUT /rpc/v1/assets/:id fast-path skips R2 writes, validates native sha256 
   );
   const page2 = (await (await req("assets?limit=2&after=k-c")).json()) as Array<{ id: string }>;
   assert.deepEqual(page2.map((x) => x.id), ["k-d", "k-e"]);
+});
+
+test("exportKeysetPage matches exportPage across all 5 collections, handles boundaries & oversized docs, and recordBookmarkVisit avoids full reads", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const req = (path: string, init: RequestInit = {}) =>
+    app.request("http://worker/rpc/v1/" + path, { ...init, headers: { ...headers, ...init.headers } }, env);
+  const rpc = async (command: StorageRpcRequest["command"]) => {
+    const res = await req("execute", {
+      method: "POST",
+      body: JSON.stringify({ protocolVersion: 1, command }),
+    });
+    return StorageRpcResponse.parse(await res.json());
+  };
+
+  // 1) Meta advertises export-keyset-v1 & visit-fast-v1, and capabilities-only mode skips count(*) table scans.
+  const metaFull = (await (await req("meta")).json()) as { capabilities: string[] };
+  assert.ok(metaFull.capabilities.includes("export-keyset-v1"));
+  assert.ok(metaFull.capabilities.includes("visit-fast-v1"));
+
+  const sqlLog: string[] = [];
+  const origPrepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql: string) => {
+    sqlLog.push(sql);
+    return origPrepare(sql);
+  };
+  const metaCapsOnly = (await (
+    await req("meta", { headers: { "X-Difu-Meta-Fields": "capabilities" } })
+  ).json()) as { capabilities: string[]; storageStats: Record<string, number> };
+  assert.ok(metaCapsOnly.capabilities.includes("export-keyset-v1"));
+  assert.ok(metaCapsOnly.capabilities.includes("visit-fast-v1"));
+  assert.equal(sqlLog.some((s) => /count\(\*\)/i.test(s)), false, "capabilities-only meta must skip count(*) scans");
+  env.DB.prepare = origPrepare;
+
+  // Verify keyset indexes were created by ensureSchema.
+  const indexNames = new Set(
+    (sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as Array<{ name: string }>).map(
+      (r) => r.name,
+    ),
+  );
+  for (const idx of ["group_position", "folder_position", "tag_name_id", "bookmark_position"]) {
+    assert.ok(indexNames.has(idx), `missing index ${idx}`);
+  }
+
+  // 2) Seed all 5 collections spanning multiple 200-record pages + preferences.
+  const now = new Date().toISOString();
+  const groupKeys = generateNKeysBetween(null, null, 12);
+  const folderKeys = generateNKeysBetween(null, null, 15);
+  const bookmarkKeys = generateNKeysBetween(null, null, 200);
+  const groups = Array.from({ length: 12 }, (_, i) => ({
+    id: `g-${String(i).padStart(3, "0")}`,
+    name: `Group ${i}`,
+    sortKey: groupKeys[i]!,
+    version: 1,
+    displayStyleOverride: null,
+  }));
+  const folders = Array.from({ length: 15 }, (_, i) => ({
+    id: `f-${String(i).padStart(3, "0")}`,
+    groupId: groups[i % groups.length]!.id,
+    name: `Folder ${i}`,
+    sortKey: folderKeys[i]!,
+    version: 1,
+  }));
+  const tags = Array.from({ length: 28 }, (_, i) => ({
+    id: `t-${String(i).padStart(3, "0")}`,
+    name: `Tag ${String(i).padStart(3, "0")}`,
+    version: 1,
+  }));
+  const bookmarks = Array.from({ length: 420 }, (_, i) => {
+    const folder = i % 3 === 0 ? folders[i % folders.length]! : null;
+    return {
+      id: `b-${String(i).padStart(4, "0")}`,
+      url: `https://example.org/${i}`,
+      title: `Bookmark ${i}`,
+      summary: i % 5 === 0 ? `Summary ${i}` : "",
+      iconAsset: null,
+      groupId: folder ? folder.groupId : groups[i % groups.length]!.id,
+      folderId: folder ? folder.id : null,
+      tagIds: [tags[i % tags.length]!.id],
+      sortKey: bookmarkKeys[i % 200]!, // deliberate duplicate sortKeys to test tie-breaking on id
+      clickCount: i % 7,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+  const themes = Array.from({ length: 4 }, (_, i) => {
+    const tokens = structuredClone(builtInThemes[0]!.theme);
+    tokens.meta.id = `custom-theme-${i}`;
+    tokens.meta.name = `Custom Theme ${i}`;
+    return { tokens, version: 1 };
+  });
+  const seed = {
+    groups,
+    folders,
+    tags,
+    bookmarks,
+    themes,
+    preferences: { ...defaultPreferences, displayStyle: "card" as const },
+  };
+  assert.ok((await rpc({ method: "importData", args: { snapshot: seed } })).ok);
+
+  // Traverse with legacy exportPage
+  const legacyAccum = {
+    groups: [] as unknown[],
+    folders: [] as unknown[],
+    tags: [] as unknown[],
+    bookmarks: [] as unknown[],
+    themes: [] as unknown[],
+    preferences: null as unknown,
+  };
+  let offset: number | null = 0;
+  let legacyRev: number | undefined;
+  while (offset !== null) {
+    const res = await rpc({ method: "exportPage", args: { offset, expectedRevision: legacyRev } });
+    assert.ok(res.ok && res.result.method === "exportPage");
+    legacyRev = res.result.data.revision;
+    legacyAccum.groups.push(...res.result.data.snapshot.groups);
+    legacyAccum.folders.push(...res.result.data.snapshot.folders);
+    legacyAccum.tags.push(...res.result.data.snapshot.tags);
+    legacyAccum.bookmarks.push(...res.result.data.snapshot.bookmarks);
+    legacyAccum.themes.push(...res.result.data.snapshot.themes);
+    legacyAccum.preferences ??= res.result.data.snapshot.preferences;
+    offset = res.result.data.nextOffset;
+  }
+
+  // Traverse with exportKeysetPage
+  const keysetAccum = {
+    groups: [] as unknown[],
+    folders: [] as unknown[],
+    tags: [] as unknown[],
+    bookmarks: [] as unknown[],
+    themes: [] as unknown[],
+    preferences: null as unknown,
+  };
+  let cursor: { collection: "groups" | "folders" | "tags" | "bookmarks" | "themes"; key: string; id: string } | undefined;
+  let keysetRev: number | undefined;
+  let pageCount = 0;
+  for (;;) {
+    pageCount++;
+    const res = await rpc({
+      method: "exportKeysetPage",
+      args: cursor ? { cursor, expectedRevision: keysetRev } : {},
+    });
+    assert.ok(res.ok && res.result.method === "exportKeysetPage");
+    keysetRev = res.result.data.revision;
+    const snap = res.result.data.snapshot;
+    const n = snap.groups.length + snap.folders.length + snap.tags.length + snap.bookmarks.length + snap.themes.length;
+    assert.ok(n <= 200, "each page must return at most 200 records");
+    if (pageCount > 1) assert.equal(snap.preferences, null, "preferences only on page 1");
+    keysetAccum.groups.push(...snap.groups);
+    keysetAccum.folders.push(...snap.folders);
+    keysetAccum.tags.push(...snap.tags);
+    keysetAccum.bookmarks.push(...snap.bookmarks);
+    keysetAccum.themes.push(...snap.themes);
+    keysetAccum.preferences ??= snap.preferences;
+    if (!res.result.data.nextCursor) break;
+    cursor = res.result.data.nextCursor;
+  }
+  assert.equal(keysetRev, legacyRev);
+  assert.deepEqual(keysetAccum, legacyAccum, "exportKeysetPage must match exportPage 100%");
+  assert.equal(pageCount, 3, "479 records should take exactly 3 pages (200 + 200 + 79)");
+
+  // 3) Expected revision conflict on exportKeysetPage
+  const conflictPage = await rpc({
+    method: "exportKeysetPage",
+    args: { expectedRevision: keysetRev! + 99 },
+  });
+  assert.equal(conflictPage.ok, false);
+  if (!conflictPage.ok) assert.equal(conflictPage.code, "VERSION_CONFLICT");
+
+  // 4) Exact 200-record collection boundary (empty remaining tables -> nextCursor: null; non-empty -> advances cleanly)
+  const exact200Keys = generateNKeysBetween(null, null, 200);
+  const exact200Groups = Array.from({ length: 200 }, (_, i) => ({
+    id: `eg-${String(i).padStart(3, "0")}`,
+    name: `Exact ${i}`,
+    sortKey: exact200Keys[i]!,
+    version: 1,
+    displayStyleOverride: null,
+  }));
+  assert.ok(
+    (
+      await rpc({
+        method: "importData",
+        args: {
+          snapshot: { groups: exact200Groups, folders: [], tags: [], bookmarks: [], themes: [], preferences: null },
+        },
+      })
+    ).ok,
+  );
+  const exactOnly = await rpc({ method: "exportKeysetPage", args: {} });
+  assert.ok(exactOnly.ok && exactOnly.result.method === "exportKeysetPage");
+  assert.equal(exactOnly.result.data.snapshot.groups.length, 200);
+  assert.equal(exactOnly.result.data.nextCursor, null, "exact 200 records with nothing after must terminate immediately");
+
+  // 5) Oversized >1 MiB document travels alone without deadlocking (preceded and followed by normal rows)
+  const bigTheme = structuredClone(builtInThemes[0]!.theme);
+  bigTheme.meta.id = "huge-theme";
+  // Insert a >1 MiB doc directly into bookmarks/groups? Note Bookmark schema caps summary; test with a >1 MiB doc in SQLite
+  // or multiple ~600 KB rows via valid tags/bookmarks? Wait: Group/Bookmark/Theme have schema limits, let's test the 1 MiB
+  // threshold with a valid snapshot using large 1.1 MiB doc stored directly in themes or test >520KB + >520KB boundary!
+  // Let's seed 2 valid groups + 1 raw >1.1 MiB bookmark row directly in SQLite (simulating oversized doc) to exercise exact byte-cap branch.
+  const normalB1 = { ...bookmarks[0]!, id: "sz-1", groupId: "eg-000", folderId: null, tagIds: [], sortKey: "a0" };
+  const normalB3 = { ...bookmarks[0]!, id: "sz-3", groupId: "eg-000", folderId: null, tagIds: [], sortKey: "a2" };
+  const hugeRawDoc = JSON.stringify({
+    ...bookmarks[0]!,
+    id: "sz-2",
+    groupId: "eg-000",
+    folderId: null,
+    tagIds: [],
+    sortKey: "a1",
+    summary: "x".repeat(1_100_000),
+  });
+  assert.ok(
+    (
+      await rpc({
+        method: "importData",
+        args: {
+          snapshot: {
+            groups: [exact200Groups[0]!],
+            folders: [],
+            tags: [],
+            bookmarks: [normalB1, normalB3],
+            themes: [],
+            preferences: null,
+          },
+        },
+      })
+    ).ok,
+  );
+  sqlite.prepare("INSERT INTO bookmarks(id, doc) VALUES(?, ?)").run("sz-2", hugeRawDoc);
+  // Read via database execute directly (bypasses Snapshot max-length zod check on hugeRawDoc) to verify Worker byte-cap logic.
+  const { execute: execDb } = await import("../src/database.js");
+  const p1 = (await execDb(env.DB, { method: "exportKeysetPage", args: {} })) as {
+    revision: number;
+    snapshot: { groups: Array<{ id: string }>; bookmarks: Array<{ id: string }> };
+    nextCursor: { collection: "groups" | "folders" | "tags" | "bookmarks" | "themes"; key: string; id: string } | null;
+  };
+  assert.equal(p1.snapshot.groups.length, 1);
+  assert.deepEqual(p1.snapshot.bookmarks.map((b) => b.id), ["sz-1"]);
+  assert.deepEqual(p1.nextCursor, { collection: "bookmarks", key: "a0", id: "sz-1" });
+
+  const p2 = (await execDb(env.DB, {
+    method: "exportKeysetPage",
+    args: { cursor: p1.nextCursor!, expectedRevision: p1.revision },
+  })) as typeof p1;
+  assert.deepEqual(p2.snapshot.bookmarks.map((b) => b.id), ["sz-2"], "oversized >1 MiB row must travel alone");
+  assert.deepEqual(p2.nextCursor, { collection: "bookmarks", key: "a1", id: "sz-2" });
+
+  const p3 = (await execDb(env.DB, {
+    method: "exportKeysetPage",
+    args: { cursor: p2.nextCursor!, expectedRevision: p1.revision },
+  })) as typeof p1;
+  assert.deepEqual(p3.snapshot.bookmarks.map((b) => b.id), ["sz-3"]);
+  assert.equal(p3.nextCursor, null);
+
+  // 6) recordBookmarkVisit: sequential & concurrent increments, preserves fields/version, bumps revision,
+  //    NOT_FOUND does NOT bump revision, and NEVER scans other tables / never calls readWorkspace.
+  sqlite.prepare("DELETE FROM bookmarks WHERE id='sz-2'").run();
+  const revBeforeVisit = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revBeforeVisit.ok && revBeforeVisit.result.method === "getRevision");
+  const startRev = revBeforeVisit.result.data;
+
+  const visitSqlLog: string[] = [];
+  env.DB.prepare = (sql: string) => {
+    visitSqlLog.push(sql);
+    return origPrepare(sql);
+  };
+  const v1 = await rpc({ method: "recordBookmarkVisit", args: { id: "sz-1" } });
+  env.DB.prepare = origPrepare;
+  assert.ok(v1.ok && v1.result.method === "recordBookmarkVisit");
+  assert.equal(v1.result.data.clickCount, 1);
+  assert.equal(
+    visitSqlLog.some((s) => /FROM\s+(groups|folders|tags|themes|user_preferences)/i.test(s)),
+    false,
+    "recordBookmarkVisit must NEVER read other tables (no readWorkspace)",
+  );
+  assert.equal(
+    visitSqlLog.some((s) => /SELECT\s+doc\s+FROM\s+bookmarks/i.test(s)),
+    false,
+    "recordBookmarkVisit must not scan bookmarks",
+  );
+
+  // Concurrent 5 visits all land cleanly with 0 lost updates.
+  const concurrentVisits = await Promise.all(
+    Array.from({ length: 5 }, () => rpc({ method: "recordBookmarkVisit", args: { id: "sz-1" } })),
+  );
+  for (const res of concurrentVisits) assert.ok(res.ok && res.result.method === "recordBookmarkVisit");
+  const afterRow = sqlite.prepare("SELECT doc FROM bookmarks WHERE id='sz-1'").get() as { doc: string };
+  const afterParsed = JSON.parse(afterRow.doc) as { clickCount: number; version: number; title: string };
+  assert.equal(afterParsed.clickCount, 6);
+  assert.equal(afterParsed.version, 1, "recordBookmarkVisit must not increment bookmark version");
+  assert.equal(afterParsed.title, normalB1.title);
+
+  const revAfterVisits = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revAfterVisits.ok && revAfterVisits.result.method === "getRevision");
+  assert.equal(revAfterVisits.result.data, startRev + 6);
+
+  // Missing bookmark returns NOT_FOUND and MUST NOT increment schema_meta.revision
+  const missingVisit = await rpc({ method: "recordBookmarkVisit", args: { id: "no-such-bookmark" } });
+  assert.equal(missingVisit.ok, false);
+  if (!missingVisit.ok) assert.equal(missingVisit.code, "NOT_FOUND");
+  const revAfterMissing = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revAfterMissing.ok && revAfterMissing.result.method === "getRevision");
+  assert.equal(revAfterMissing.result.data, startRev + 6, "NOT_FOUND visit must roll back revision update");
+
+  // 7) Finding #3 guard: recordBookmarkVisit with expectedGroupId atomically enforces group ownership.
+  const wrongGroupVisit = await rpc({
+    method: "recordBookmarkVisit",
+    args: { id: "sz-1", expectedGroupId: "wrong-group" },
+  });
+  assert.equal(wrongGroupVisit.ok, false);
+  if (!wrongGroupVisit.ok) assert.equal(wrongGroupVisit.code, "NOT_FOUND");
+  const revAfterWrongGroup = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revAfterWrongGroup.ok && revAfterWrongGroup.result.method === "getRevision");
+  assert.equal(revAfterWrongGroup.result.data, startRev + 6, "mismatched expectedGroupId must not bump revision");
+  const rightGroupVisit = await rpc({
+    method: "recordBookmarkVisit",
+    args: { id: "sz-1", expectedGroupId: "eg-000" },
+  });
+  assert.ok(rightGroupVisit.ok && rightGroupVisit.result.method === "recordBookmarkVisit");
+  assert.equal(rightGroupVisit.result.data.clickCount, 7);
+
+  // 8) Finding #5 guard: clickCount at MAX_SAFE_INTEGER fails atomically with INVALID_COMMAND without mutating doc or revision.
+  const maxBm = {
+    ...normalB1,
+    id: "bm-max-cc",
+    sortKey: "a5",
+    clickCount: Number.MAX_SAFE_INTEGER,
+  };
+  assert.ok((await rpc({ method: "createBookmark", args: { bookmark: maxBm } })).ok);
+  const revBeforeOverflow = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revBeforeOverflow.ok && revBeforeOverflow.result.method === "getRevision");
+  const overflowVisit = await rpc({ method: "recordBookmarkVisit", args: { id: "bm-max-cc" } });
+  assert.equal(overflowVisit.ok, false);
+  if (!overflowVisit.ok) assert.equal(overflowVisit.code, "INVALID_COMMAND");
+  const revAfterOverflow = await rpc({ method: "getRevision", args: {} });
+  assert.ok(revAfterOverflow.ok && revAfterOverflow.result.method === "getRevision");
+  assert.equal(revAfterOverflow.result.data, revBeforeOverflow.result.data, "overflow must roll back revision");
+  const snapAfterOverflow = await rpc({ method: "exportKeysetPage", args: {} });
+  assert.ok(snapAfterOverflow.ok && snapAfterOverflow.result.method === "exportKeysetPage");
+  assert.equal(
+    snapAfterOverflow.result.data.snapshot.bookmarks.find((b) => b.id === "bm-max-cc")?.clickCount,
+    Number.MAX_SAFE_INTEGER,
+  );
+
+  // 9) Finding #11 guard: page 1 1 MiB budget accounts for preferences + JSON wrapper overhead.
+  const largeSearchEngines = Array.from({ length: 60 }, (_, i) => ({
+    id: `se-${i}`,
+    name: `Engine ${i} ${"n".repeat(40)}`,
+    template: `https://search-${i}.example.org/search?q=%s&pad=${"p".repeat(1900)}`,
+  }));
+  const largePrefs = {
+    ...defaultPreferences,
+    searchEngines: largeSearchEngines,
+    defaultSearchEngine: "se-0",
+  };
+  const paddedKeys = generateNKeysBetween(null, null, 165);
+  const paddedBookmarks = Array.from({ length: 165 }, (_, i) => ({
+    id: `pad-b-${String(i).padStart(3, "0")}`,
+    url: `https://pad.example.org/${i}/${"u".repeat(3900)}`,
+    title: `Pad ${i} ${"t".repeat(200)}`,
+    summary: "s".repeat(2000),
+    iconAsset: null,
+    groupId: null,
+    folderId: null,
+    tagIds: [],
+    sortKey: paddedKeys[i]!,
+    clickCount: 0,
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  }));
+  assert.ok(
+    (
+      await rpc({
+        method: "importData",
+        args: {
+          snapshot: {
+            groups: [],
+            folders: [],
+            tags: [],
+            bookmarks: paddedBookmarks,
+            themes: [],
+            preferences: largePrefs,
+          },
+        },
+      })
+    ).ok,
+  );
+  const capPage1 = await rpc({ method: "exportKeysetPage", args: {} });
+  assert.ok(capPage1.ok && capPage1.result.method === "exportKeysetPage");
+  const capPage1Bytes = Buffer.byteLength(JSON.stringify(capPage1.result.data.snapshot));
+  assert.ok(
+    capPage1Bytes <= 1048576,
+    `page 1 snapshot including preferences must stay <= 1 MiB, got ${capPage1Bytes} bytes`,
+  );
+  assert.ok(capPage1.result.data.nextCursor !== null, "remaining bookmarks must spill to page 2");
+  const capPage2 = await rpc({
+    method: "exportKeysetPage",
+    args: { cursor: capPage1.result.data.nextCursor!, expectedRevision: capPage1.result.data.revision },
+  });
+  assert.ok(capPage2.ok && capPage2.result.method === "exportKeysetPage");
+  assert.equal(capPage2.result.data.nextCursor, null);
+  assert.equal(
+    capPage1.result.data.snapshot.bookmarks.length + capPage2.result.data.snapshot.bookmarks.length,
+    165,
+  );
 });

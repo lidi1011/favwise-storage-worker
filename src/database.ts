@@ -6,6 +6,7 @@ import {
   type WorkspaceData,
   type StorageRpcRequest,
   type Bookmark,
+  type ExportKeysetCursor,
 } from "./core/index.js";
 
 export interface Statement {
@@ -77,6 +78,9 @@ export async function ensureSchema(db: Database) {
       "CREATE TABLE IF NOT EXISTS bookmark_tags (bookmark_id TEXT REFERENCES bookmarks(id) ON DELETE CASCADE,tag_id TEXT REFERENCES tags(id),PRIMARY KEY(bookmark_id,tag_id))",
       "CREATE TABLE IF NOT EXISTS preference_assets (asset_id TEXT PRIMARY KEY NOT NULL REFERENCES assets(id))",
       "CREATE TABLE IF NOT EXISTS batch_receipts (id TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+      "CREATE INDEX IF NOT EXISTS group_position ON groups(sort_key,id)",
+      "CREATE INDEX IF NOT EXISTS folder_position ON folders(sort_key,id)",
+      "CREATE INDEX IF NOT EXISTS tag_name_id ON tags(name,id)",
       "CREATE INDEX IF NOT EXISTS bookmark_position ON bookmarks(sort_key,id)",
       "CREATE INDEX IF NOT EXISTS tag_bookmarks ON bookmark_tags(tag_id,bookmark_id)",
     ];
@@ -387,10 +391,180 @@ async function exportPage(db: Database, args: Extract<Command, { method: "export
     nextOffset: records!.results.length > count ? args.offset + count : null,
   };
 }
+const KEYSET_COLLECTIONS = ["groups", "folders", "tags", "bookmarks", "themes"] as const;
+type KeysetCollection = (typeof KEYSET_COLLECTIONS)[number];
+const KEYSET_PAGE_LIMIT = 200;
+const KEYSET_MAX_PAGE_BYTES = 1048576;
+const SNAPSHOT_BASE_OVERHEAD_BYTES = new TextEncoder().encode(JSON.stringify(empty())).byteLength;
+const MAX_SAFE_CLICK_COUNT = Number.MAX_SAFE_INTEGER;
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function buildKeysetQuery(
+  db: Database,
+  table: KeysetCollection,
+  cursor: ExportKeysetCursor | undefined,
+  count: number,
+  remaining: number,
+  totalBytes: number,
+): Statement {
+  const keyCol = table === "tags" ? "name" : table === "themes" ? "id" : "sort_key";
+  const orderBy = table === "themes" ? "id" : `${keyCol},id`;
+  const where =
+    cursor && cursor.collection === table
+      ? table === "themes"
+        ? " WHERE id>?"
+        : ` WHERE (${keyCol},id)>(?,?)`
+      : "";
+  const sql =
+    `WITH page AS (SELECT ${keyCol} AS sort_value,id,doc,length(CAST(doc AS BLOB)) AS byte_len FROM ${table}${where} ORDER BY ${orderBy} LIMIT ?), ` +
+    `sized AS (SELECT sort_value,id,doc,byte_len,row_number() OVER w AS n,sum(byte_len+1) OVER w AS cum_bytes FROM page WINDOW w AS (ORDER BY sort_value,id)) ` +
+    `SELECT sort_value,id,byte_len,CASE WHEN (?=0 AND n=1) OR (n<=? AND ?+cum_bytes<=${KEYSET_MAX_PAGE_BYTES}) THEN doc END AS doc FROM sized ORDER BY n`;
+  const whereParams: (string | number)[] =
+    cursor && cursor.collection === table
+      ? table === "themes"
+        ? [cursor.id]
+        : [cursor.key, cursor.id]
+      : [];
+  return db.prepare(sql).bind(...whereParams, remaining + 1, count, remaining, totalBytes);
+}
+
+async function exportKeysetPage(
+  db: Database,
+  args: Extract<Command, { method: "exportKeysetPage" }>["args"],
+): Promise<{ revision: number; snapshot: WorkspaceData; nextCursor: ExportKeysetCursor | null }> {
+  const startIndex = args.cursor ? KEYSET_COLLECTIONS.indexOf(args.cursor.collection) : 0;
+  const data = empty();
+  let revision: number | null = null;
+  let count = 0;
+  let totalBytes = SNAPSHOT_BASE_OVERHEAD_BYTES;
+  let lastCursor: ExportKeysetCursor | null = null;
+  let hasMore = false;
+
+  for (let i = startIndex; i < KEYSET_COLLECTIONS.length; i++) {
+    const table = KEYSET_COLLECTIONS[i]!;
+    const remaining = KEYSET_PAGE_LIMIT - count;
+    const isFirstBatch: boolean = revision === null;
+
+    if (remaining <= 0 || (count > 0 && totalBytes >= KEYSET_MAX_PAGE_BYTES)) {
+      const rest = KEYSET_COLLECTIONS.slice(i);
+      const probeResults = await db.batch<{ revision?: number; has_row?: number }>([
+        db.prepare("SELECT revision FROM schema_meta WHERE id=1"),
+        ...rest.map((col) => db.prepare("SELECT 1 AS has_row FROM " + col + " LIMIT 1")),
+      ]);
+      const probeRev = probeResults[0]!.results[0]!.revision!;
+      if (probeRev !== revision) throw new WorkspaceError("VERSION_CONFLICT");
+      if (probeResults.slice(1).some((res) => res.results.length > 0)) {
+        hasMore = true;
+      }
+      break;
+    }
+
+    const metaStmt: Statement =
+      isFirstBatch && !args.cursor
+        ? db.prepare("SELECT revision,(SELECT doc FROM user_preferences LIMIT 1) AS doc FROM schema_meta WHERE id=1")
+        : db.prepare("SELECT revision FROM schema_meta WHERE id=1");
+    const dataStmt: Statement = buildKeysetQuery(
+      db,
+      table,
+      i === startIndex ? args.cursor : undefined,
+      count,
+      remaining,
+      totalBytes,
+    );
+    const [metaRes, rowsRes] = await db.batch<{
+      revision?: number;
+      doc: string | null;
+      sort_value?: string;
+      id?: string;
+      byte_len?: number;
+    }>([metaStmt, dataStmt]);
+
+    const batchRev: number = metaRes!.results[0]!.revision!;
+    if (isFirstBatch) {
+      if (args.expectedRevision !== undefined && batchRev !== args.expectedRevision) {
+        throw new WorkspaceError("VERSION_CONFLICT");
+      }
+      revision = batchRev;
+      if (!args.cursor && metaRes!.results[0]!.doc) {
+        data.preferences = formatPreferencesForWire(metaRes!.results[0]!.doc);
+        // Replace the 4-byte "null" placeholder in SNAPSHOT_BASE_OVERHEAD_BYTES with actual wire preferences bytes.
+        totalBytes += utf8ByteLength(JSON.stringify(data.preferences)) - 4;
+      }
+    } else if (batchRev !== revision) {
+      throw new WorkspaceError("VERSION_CONFLICT");
+    }
+
+    for (const r of rowsRes!.results) {
+      if (r.doc === null) {
+        hasMore = true;
+        break;
+      }
+      const rowBytes = Number(r.byte_len ?? 0) + (data[table].length > 0 ? 1 : 0);
+      if (count > 0 && totalBytes + rowBytes > KEYSET_MAX_PAGE_BYTES) {
+        hasMore = true;
+        break;
+      }
+      data[table].push(JSON.parse(r.doc));
+      count++;
+      totalBytes += rowBytes;
+      lastCursor = { collection: table, key: r.sort_value!, id: r.id! };
+    }
+    if (hasMore) break;
+  }
+
+  return {
+    revision: revision!,
+    snapshot: data,
+    nextCursor: hasMore ? lastCursor : null,
+  };
+}
+
+async function recordBookmarkVisit(
+  db: Database,
+  id: string,
+  expectedGroupId?: string,
+): Promise<{ clickCount: number }> {
+  const whereClause = expectedGroupId !== undefined ? "id = ? AND group_id = ?" : "id = ?";
+  const whereParams = expectedGroupId !== undefined ? [id, expectedGroupId] : [id];
+  try {
+    const [updated] = await db.batch<{ clickCount: number }>([
+      db
+        .prepare(
+          `UPDATE bookmarks SET doc = json_set(doc, '$.clickCount', COALESCE(json_extract(doc, '$.clickCount'), 0) + 1) WHERE ${whereClause} AND COALESCE(json_extract(doc, '$.clickCount'), 0) >= 0 AND COALESCE(json_extract(doc, '$.clickCount'), 0) < ${MAX_SAFE_CLICK_COUNT} RETURNING CAST(json_extract(doc, '$.clickCount') AS INTEGER) AS clickCount`,
+        )
+        .bind(...whereParams),
+      db.prepare("UPDATE schema_meta SET revision = CASE WHEN changes() = 1 THEN revision + 1 ELSE -1 END WHERE id = 1"),
+    ]);
+    const row = updated?.results[0];
+    if (!row || !Number.isSafeInteger(row.clickCount) || row.clickCount < 0) {
+      throw new WorkspaceError("NOT_FOUND");
+    }
+    return { clickCount: row.clickCount };
+  } catch (e) {
+    if (e instanceof WorkspaceError) throw e;
+    if (/revision >= 0/i.test(String(e))) {
+      const existing = await db
+        .prepare(`SELECT 1 AS hit FROM bookmarks WHERE ${whereClause}`)
+        .bind(...whereParams)
+        .first<{ hit: number }>();
+      if (existing) throw new WorkspaceError("INVALID_COMMAND");
+      throw new WorkspaceError("NOT_FOUND");
+    }
+    throw e;
+  }
+}
+
 export async function execute(db: Database, c: Command) {
   switch (c.method) {
     case "exportPage":
       return exportPage(db, c.args);
+    case "exportKeysetPage":
+      return exportKeysetPage(db, c.args);
+    case "recordBookmarkVisit":
+      return recordBookmarkVisit(db, c.args.id, c.args.expectedGroupId);
     case "getRevision":
       return (await db.prepare("SELECT revision FROM schema_meta WHERE id=1").first<{ revision: number }>())!
         .revision;

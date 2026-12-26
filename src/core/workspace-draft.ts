@@ -217,7 +217,8 @@ export class WorkspaceDraft {
         return this.preferences(c.args.preferences, c.args.expectedVersion);
       case "visitBookmark": {
         const b = required(d.bookmarks.find((b) => b.id === c.args.id));
-        return { clickCount: ++b.clickCount };
+        b.clickCount = nextSafeVersion(b.clickCount);
+        return { clickCount: b.clickCount };
       }
       case "syncTags": {
         const b = required(d.bookmarks.find((b) => b.id === c.args.bookmarkId));

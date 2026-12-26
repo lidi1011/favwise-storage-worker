@@ -36,7 +36,30 @@ app.onError((e, c) => {
   if (e instanceof SyntaxError) return c.json(failed("INVALID_COMMAND"), 400);
   return c.json({ code: "STORAGE_ERROR" }, 500);
 });
+const WORKER_CAPABILITIES = [
+  "bookmarks",
+  "assets",
+  "batch",
+  "migration-v1",
+  "json-assets-v1",
+  "preferences-v2",
+  "preferences-v3",
+  "preferences-v4",
+  "folder-move-v1",
+  "bookmark-url-v2",
+  "export-keyset-v1",
+  "visit-fast-v1",
+];
 app.get("/rpc/v1/meta", async (c) => {
+  if (c.req.header("X-Difu-Meta-Fields") === "capabilities") {
+    const row = await c.env.DB.prepare("SELECT schema_version AS n FROM schema_meta WHERE id=1").first<{ n: number }>();
+    return c.json({
+      protocolVersion: 1,
+      schemaVersion: row!.n,
+      capabilities: WORKER_CAPABILITIES,
+      storageStats: {},
+    });
+  }
   const tables = ["bookmarks", "groups", "folders", "tags", "assets"];
   const results = await c.env.DB.batch<{ n: number }>([
     ...tables.map((t) => c.env.DB.prepare("SELECT count(*) AS n FROM " + t)),
@@ -45,18 +68,7 @@ app.get("/rpc/v1/meta", async (c) => {
   return c.json({
     protocolVersion: 1,
     schemaVersion: results[tables.length]!.results[0]!.n,
-    capabilities: [
-      "bookmarks",
-      "assets",
-      "batch",
-      "migration-v1",
-      "json-assets-v1",
-      "preferences-v2",
-      "preferences-v3",
-      "preferences-v4",
-      "folder-move-v1",
-      "bookmark-url-v2",
-    ],
+    capabilities: WORKER_CAPABILITIES,
     storageStats: Object.fromEntries(tables.map((t, i) => [t, results[i]!.results[0]!.n])),
   });
 });

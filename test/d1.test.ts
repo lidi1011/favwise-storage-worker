@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getPlatformProxy } from "wrangler";
-import { defaultPreferences, Snapshot } from "../src/core/index.js";
+import { defaultPreferences, generateNKeysBetween, Snapshot } from "../src/core/index.js";
 import app from "../src/index.js";
 import { ensureSchema, execute, sha256, type Bindings } from "../src/database.js";
 
@@ -159,4 +159,146 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   });
   const delAfterUnref = await app.request("http://worker/rpc/v1/assets/d1-icon", { method: "DELETE", headers }, env);
   assert.equal(delAfterUnref.status, 200);
+
+  // Real D1 keyset indexes, EXPLAIN QUERY PLAN index seek, exportKeysetPage parity, and single-row recordBookmarkVisit.
+  const idxRows = (
+    await db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all<{ name: string }>()
+  ).results.map((r) => r.name);
+  for (const name of ["group_position", "folder_position", "tag_name_id", "bookmark_position"]) {
+    assert.ok(idxRows.includes(name), `Wrangler D1 missing index ${name}`);
+  }
+  const planRows = (
+    await db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT sort_key,id,doc FROM bookmarks WHERE (sort_key,id)>(?,?) ORDER BY sort_key,id LIMIT 201",
+      )
+      .bind("a0", "b0")
+      .all<{ detail: string }>()
+  ).results;
+  assert.ok(
+    planRows.some((r) => /SEARCH bookmarks USING INDEX bookmark_position/i.test(r.detail)),
+    `expected index seek in D1 query plan, got: ${JSON.stringify(planRows)}`,
+  );
+
+  // Seed 260 bookmarks + groups/folders/tags/themes and verify exportKeysetPage matches exportPage 100%.
+  const bulkKeys = generateNKeysBetween(null, null, 260);
+  const bulkBookmarks = Array.from({ length: 260 }, (_, i) => ({
+    id: `d1-bm-${String(i).padStart(3, "0")}`,
+    url: `https://d1.example/${i}`,
+    title: `D1 BM ${i}`,
+    summary: "",
+    iconAsset: null,
+    groupId: "g",
+    folderId: null,
+    tagIds: ["t1"],
+    sortKey: bulkKeys[i]!,
+    clickCount: 0,
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  }));
+  await execute(db, {
+    method: "importData",
+    args: {
+      snapshot: {
+        groups: [{ id: "g", name: "Work", sortKey: "a0", version: 1, displayStyleOverride: null }],
+        folders: [{ id: "f1", name: "Guides", groupId: "g", sortKey: "a0", version: 1 }],
+        tags: [{ id: "t1", name: "Docs", version: 1 }],
+        bookmarks: bulkBookmarks,
+        themes: [],
+        preferences: defaultPreferences,
+      },
+    },
+  });
+
+  const legacyAll = { groups: [] as unknown[], folders: [] as unknown[], tags: [] as unknown[], bookmarks: [] as unknown[], themes: [] as unknown[], preferences: null as unknown };
+  let off: number | null = 0;
+  let rev0: number | undefined;
+  while (off !== null) {
+    const p = (await execute(db, { method: "exportPage", args: { offset: off, expectedRevision: rev0 } })) as {
+      revision: number;
+      snapshot: { groups: unknown[]; folders: unknown[]; tags: unknown[]; bookmarks: unknown[]; themes: unknown[]; preferences: unknown };
+      nextOffset: number | null;
+    };
+    rev0 = p.revision;
+    legacyAll.groups.push(...p.snapshot.groups);
+    legacyAll.folders.push(...p.snapshot.folders);
+    legacyAll.tags.push(...p.snapshot.tags);
+    legacyAll.bookmarks.push(...p.snapshot.bookmarks);
+    legacyAll.themes.push(...p.snapshot.themes);
+    legacyAll.preferences ??= p.snapshot.preferences;
+    off = p.nextOffset;
+  }
+
+  const keysetAll = { groups: [] as unknown[], folders: [] as unknown[], tags: [] as unknown[], bookmarks: [] as unknown[], themes: [] as unknown[], preferences: null as unknown };
+  let cur: { collection: "groups" | "folders" | "tags" | "bookmarks" | "themes"; key: string; id: string } | undefined;
+  let kRev: number | undefined;
+  let kPages = 0;
+  for (;;) {
+    kPages++;
+    const p = (await execute(db, {
+      method: "exportKeysetPage",
+      args: cur ? { cursor: cur, expectedRevision: kRev } : {},
+    })) as {
+      revision: number;
+      snapshot: { groups: unknown[]; folders: unknown[]; tags: unknown[]; bookmarks: unknown[]; themes: unknown[]; preferences: unknown };
+      nextCursor: typeof cur | null;
+    };
+    kRev = p.revision;
+    keysetAll.groups.push(...p.snapshot.groups);
+    keysetAll.folders.push(...p.snapshot.folders);
+    keysetAll.tags.push(...p.snapshot.tags);
+    keysetAll.bookmarks.push(...p.snapshot.bookmarks);
+    keysetAll.themes.push(...p.snapshot.themes);
+    keysetAll.preferences ??= p.snapshot.preferences;
+    if (!p.nextCursor) break;
+    cur = p.nextCursor;
+  }
+  assert.equal(kRev, rev0);
+  assert.equal(kPages, 2);
+  assert.deepEqual(keysetAll, legacyAll);
+
+  // Real D1 recordBookmarkVisit: increments clickCount & revision without touching other tables; missing throws NOT_FOUND cleanly.
+  const revBefore = (await execute(db, { method: "getRevision", args: {} })) as number;
+  const visited = (await execute(db, { method: "recordBookmarkVisit", args: { id: "d1-bm-000" } })) as {
+    clickCount: number;
+  };
+  assert.equal(visited.clickCount, 1);
+  assert.equal(await execute(db, { method: "getRevision", args: {} }), revBefore + 1);
+  await assert.rejects(
+    () => execute(db, { method: "recordBookmarkVisit", args: { id: "does-not-exist" } }),
+    /NOT_FOUND/,
+  );
+  assert.equal(await execute(db, { method: "getRevision", args: {} }), revBefore + 1);
+
+  // Real D1 atomic expectedGroupId check & MAX_SAFE_INTEGER clickCount overflow guard
+  await assert.rejects(
+    () => execute(db, { method: "recordBookmarkVisit", args: { id: "d1-bm-000", expectedGroupId: "wrong-g" } }),
+    /NOT_FOUND/,
+  );
+  assert.equal(await execute(db, { method: "getRevision", args: {} }), revBefore + 1);
+  const sharedOk = (await execute(db, {
+    method: "recordBookmarkVisit",
+    args: { id: "d1-bm-000", expectedGroupId: "g" },
+  })) as { clickCount: number };
+  assert.equal(sharedOk.clickCount, 2);
+  assert.equal(await execute(db, { method: "getRevision", args: {} }), revBefore + 2);
+
+  await execute(db, {
+    method: "createBookmark",
+    args: {
+      bookmark: {
+        ...bulkBookmarks[0]!,
+        id: "d1-bm-max",
+        sortKey: "z0",
+        clickCount: Number.MAX_SAFE_INTEGER,
+      },
+    },
+  });
+  const revBeforeMax = (await execute(db, { method: "getRevision", args: {} })) as number;
+  await assert.rejects(
+    () => execute(db, { method: "recordBookmarkVisit", args: { id: "d1-bm-max" } }),
+    /INVALID_COMMAND/,
+  );
+  assert.equal(await execute(db, { method: "getRevision", args: {} }), revBeforeMax);
 });

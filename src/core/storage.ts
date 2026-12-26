@@ -57,6 +57,20 @@ const writes = [
   command("setPreferences", z.strictObject({ preferences: UserPreferences, expectedVersion: Version.nullable() })),
 ] as const;
 const revision = z.int().nonnegative();
+export const ExportKeysetCollection = z.enum(["groups", "folders", "tags", "bookmarks", "themes"]);
+export type ExportKeysetCollection = z.infer<typeof ExportKeysetCollection>;
+export const ExportKeysetCursor = z
+  .strictObject({
+    collection: ExportKeysetCollection,
+    key: z.string().min(1).max(256),
+    id: Id,
+  })
+  .superRefine((val, ctx) => {
+    if (val.collection === "themes" && !Id.safeParse(val.key).success) {
+      ctx.addIssue({ code: "custom", path: ["key"], message: "Theme cursor key must be a valid Id" });
+    }
+  });
+export type ExportKeysetCursor = z.infer<typeof ExportKeysetCursor>;
 export const AssetMeta = z.strictObject({ id: Id, sha256: z.string().regex(/^[a-f0-9]{64}$/),
   contentType: z.enum(["image/png","image/jpeg","image/webp","image/svg+xml","image/x-icon"]), sizeBytes: z.int().nonnegative() });
 export type AssetMeta = z.infer<typeof AssetMeta>;
@@ -67,11 +81,13 @@ const storageCommand = z.discriminatedUnion("method", [
   command("listTags", empty), command("listThemes", empty), command("getPreferences", empty),
   command("getBookmarksById", z.strictObject({ids:z.array(Id).max(1000)})),
   command("exportPage",z.strictObject({offset:z.int().nonnegative(),expectedRevision:revision.optional()})),
+  command("exportKeysetPage",z.strictObject({cursor:ExportKeysetCursor.optional(),expectedRevision:revision.optional()})),
   command("getRevision",empty), command("getBatchReceipt",z.strictObject({key:Id})),
   command("exportSnapshot", empty), command("readWorkspace", empty), ...writes,
   command("commitChanges", z.strictObject({expectedRevision: revision, timestamp: IsoTimestamp, receipt:z.strictObject({key:Id,digest:AssetMeta.shape.sha256}).optional(), changes: z.array(change).min(1)})),
   command("importData", z.strictObject({snapshot: Snapshot, expectedRevision: revision.optional(), append: z.boolean().optional()})),
   command("visitBookmark", z.strictObject({id: Id})),
+  command("recordBookmarkVisit", z.strictObject({id: Id, expectedGroupId: Id.optional()})),
   command("applyBatchPlan", z.strictObject({ idempotencyKey: Id, operations: z.array(z.discriminatedUnion("method", writes)).min(1) })),
 ]);
 export const StorageRpcRequest = z.strictObject({ protocolVersion: z.literal(protocolVersion), command: storageCommand });
@@ -118,6 +134,8 @@ export const StorageRpcResult = z.discriminatedUnion("method", [
   result("listTags", z.array(Tag)), result("listThemes", z.array(storedTheme)),
   result("getBookmarksById",z.array(Bookmark)), result("getRevision",revision), result("getBatchReceipt",AssetMeta.shape.sha256.nullable()),
   result("exportPage", z.strictObject({revision,snapshot:Snapshot,nextOffset:z.int().nonnegative().nullable()})),
+  result("exportKeysetPage", z.strictObject({revision,snapshot:Snapshot,nextCursor:ExportKeysetCursor.nullable()})),
+  result("recordBookmarkVisit", z.strictObject({clickCount:z.int().nonnegative()})),
   result("readWorkspace", z.strictObject({revision, snapshot: Snapshot})),
   result("getPreferences", UserPreferences.nullable()), result("exportSnapshot", Snapshot),
   z.strictObject({ method: z.enum([...writes.map(w => w.shape.method.value), "applyBatchPlan", "commitChanges", "importData", "visitBookmark"]), data: z.strictObject({ committed: z.literal(true) }) }),
