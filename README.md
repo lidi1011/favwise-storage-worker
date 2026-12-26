@@ -84,7 +84,7 @@ curl -fsS \
   "https://favwise-storage.<your-subdomain>.workers.dev/rpc/v1/meta"
 ```
 
-Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2", "preferences-v3", "folder-move-v1", "bookmark-url-v2"]`.
+Expected `200 OK` response includes `"protocolVersion": 1` and capabilities `["bookmarks", "assets", "batch", "migration-v1", "json-assets-v1", "preferences-v2", "preferences-v3", "preferences-v4", "folder-move-v1", "bookmark-url-v2"]`.
 
 Then connect and migrate inside your browser at **https://favwise.com/settings?tab=storage**.
 
@@ -94,7 +94,7 @@ Then connect and migrate inside your browser at **https://favwise.com/settings?t
 
 See the authoritative maintenance procedures in **https://favwise.com/docs/cloudflare.md** (Section 5):
 
-- **Upgrade existing Worker** (`409 WORKER_UPGRADE_REQUIRED` for `preferences-v2` / `preferences-v3` / `folder-move-v1` / `bookmark-url-v2` or async batch-organize `json-assets-v1`):
+- **Upgrade existing Worker** (`409 WORKER_UPGRADE_REQUIRED` for `preferences-v2` / `preferences-v3` / `preferences-v4` / `folder-move-v1` / `bookmark-url-v2` or async batch-organize `json-assets-v1`):
   - **Standalone CLI**: `git pull --ff-only && npm install && npx wrangler deploy --config wrangler.local.jsonc` (prepend `NODE_USE_ENV_PROXY=1` if behind a proxy).
   - **Legacy monorepo CLI** (`apps/storage-worker/wrangler.local.jsonc`): clone this repo, preserve your existing Worker `name`, D1 `database_id`, and R2 `bucket_name` in root `wrangler.local.jsonc` with `"build": { "command": "npm run build" }`, then deploy.
   - **One-Click Deploy**: sync your GitHub fork with upstream `lidi1011/favwise-storage-worker` so Cloudflare redeploys the existing Worker in place — do not create a second empty Worker.

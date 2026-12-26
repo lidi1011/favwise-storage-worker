@@ -53,6 +53,7 @@ app.get("/rpc/v1/meta", async (c) => {
       "json-assets-v1",
       "preferences-v2",
       "preferences-v3",
+      "preferences-v4",
       "folder-move-v1",
       "bookmark-url-v2",
     ],
@@ -302,9 +303,15 @@ app.get("/rpc/v1/assets/:id", async (c) => {
 });
 app.delete("/rpc/v1/assets/:id", async (c) => {
   const id = c.req.param("id");
-  const row = await c.env.DB.prepare("DELETE FROM assets WHERE id=? RETURNING object_key")
-    .bind(id)
-    .first<{ object_key: string }>();
+  let row: { object_key: string } | null;
+  try {
+    row = await c.env.DB.prepare("DELETE FROM assets WHERE id=? RETURNING object_key")
+      .bind(id)
+      .first<{ object_key: string }>();
+  } catch (e) {
+    if (/constraint/i.test(String(e))) throw new WorkspaceError("VERSION_CONFLICT");
+    throw e;
+  }
   if (row) await c.env.ASSETS.delete(row.object_key);
   await c.env.ASSETS.delete(ephemeralKey(id));
   return c.json({ committed: true });

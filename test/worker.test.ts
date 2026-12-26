@@ -24,7 +24,7 @@ test("negotiated private Worker, transactional RPC, receipts and verified object
       "UNSUPPORTED_VERSION",
     );
   for (let i = 0; i < 2; i++) assert.equal((await (await req("meta")).json()).schemaVersion, 1);
-  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()!.n, 10);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type='table'").get()!.n, 11);
   async function rpc(command: StorageRpcRequest["command"], code?: string) {
     const res = await req("execute", {
       method: "POST",
@@ -367,6 +367,7 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
     await app.request("http://worker/rpc/v1/meta", { headers }, env)
   ).json()) as { capabilities: string[] };
   assert.ok(meta.capabilities.includes("preferences-v3"));
+  assert.ok(meta.capabilities.includes("preferences-v4"));
 
   const rpc = async (command: StorageRpcRequest["command"]) => {
     const res = await app.request(
@@ -419,9 +420,9 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
   );
   assert.equal(badRes.status, 400);
 
-  // Finding 1 guard: default dockLabelStyle "pill" (or omitted by pre-v3 API) is omitted on wire
-  // across getPreferences, exportPage, exportSnapshot, and readWorkspace so pre-v3 strict APIs never 502.
-  const { dockLabelStyle: _omit, ...legacyPrefs } = defaultPreferences;
+  // Finding 1 guard: default dockLabelStyle "pill" and empty customWallpapers [] (or omitted by legacy API)
+  // are omitted on wire across getPreferences, exportPage, exportSnapshot, and readWorkspace so pre-v3/v4 strict APIs never 502.
+  const { dockLabelStyle: _omit, customWallpapers: _omitCw, ...legacyPrefs } = defaultPreferences;
   const legacyWriteRes = await app.request(
     "http://worker/rpc/v1/execute",
     {
@@ -450,9 +451,14 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
   const rawGet = await rawCall({ method: "getPreferences", args: {} });
   assert.equal(rawGet.ok, true);
   assert.equal("dockLabelStyle" in (rawGet.result!.data as Record<string, unknown>), false);
+  assert.equal("customWallpapers" in (rawGet.result!.data as Record<string, unknown>), false);
   const rawPage = await rawCall({ method: "exportPage", args: { offset: 0 } });
   assert.equal(
     "dockLabelStyle" in ((rawPage.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
+    false,
+  );
+  assert.equal(
+    "customWallpapers" in ((rawPage.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
     false,
   );
   const rawSnap = await rawCall({ method: "exportSnapshot", args: {} });
@@ -460,15 +466,172 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
     "dockLabelStyle" in ((rawSnap.result!.data as { preferences: Record<string, unknown> }).preferences),
     false,
   );
+  assert.equal(
+    "customWallpapers" in ((rawSnap.result!.data as { preferences: Record<string, unknown> }).preferences),
+    false,
+  );
   const rawRead = await rawCall({ method: "readWorkspace", args: {} });
   assert.equal(
     "dockLabelStyle" in ((rawRead.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
     false,
   );
-  // New v3 parser still sees dockLabelStyle === "pill" via Zod default.
+  assert.equal(
+    "customWallpapers" in ((rawRead.result!.data as { snapshot: { preferences: Record<string, unknown> } }).snapshot.preferences),
+    false,
+  );
+  // New v4 parser still sees dockLabelStyle === "pill" and customWallpapers === [] via Zod defaults.
   const parsedGet = await rpc({ method: "getPreferences", args: {} });
   assert.ok(parsedGet.ok && parsedGet.result.method === "getPreferences");
   assert.equal(parsedGet.result.data?.dockLabelStyle, "pill");
+  assert.deepEqual(parsedGet.result.data?.customWallpapers, []);
+
+  // Validate customWallpapers asset references in Worker persist (reject missing & non-wallpaper .ico, accept valid PNG + HTTPS URL).
+  const missingAssetRes = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: {
+        ...defaultPreferences,
+        customWallpapers: [{ id: "cw-miss", kind: "asset", assetId: "no-such-asset", name: "Missing" }],
+      },
+      expectedVersion: 2,
+    },
+  });
+  assert.equal(missingAssetRes.ok, false);
+  if (!missingAssetRes.ok) assert.equal(missingAssetRes.code, "INVALID_COMMAND");
+
+  const icoBytes = Uint8Array.from([0, 0, 1, 0, 1, 0, 16, 16]).buffer;
+  const icoSha = await sha256(icoBytes);
+  assert.equal(
+    (
+      await app.request(
+        "http://worker/rpc/v1/assets/wp-ico",
+        {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "image/x-icon", "X-Difu-Sha256": icoSha },
+          body: icoBytes,
+        },
+        env,
+      )
+    ).status,
+    200,
+  );
+  const icoRejected = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: {
+        ...defaultPreferences,
+        customWallpapers: [{ id: "cw-ico", kind: "asset", assetId: "wp-ico", name: "BadIco" }],
+      },
+      expectedVersion: 2,
+    },
+  });
+  assert.equal(icoRejected.ok, false);
+  if (!icoRejected.ok) assert.equal(icoRejected.code, "INVALID_COMMAND");
+
+  const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 7, 8]).buffer;
+  const pngSha = await sha256(pngBytes);
+  assert.equal(
+    (
+      await app.request(
+        "http://worker/rpc/v1/assets/wp-png",
+        {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "image/png", "X-Difu-Sha256": pngSha },
+          body: pngBytes,
+        },
+        env,
+      )
+    ).status,
+    200,
+  );
+  const savedGallery = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: {
+        ...defaultPreferences,
+        customWallpapers: [
+          { id: "cw-png", kind: "asset", assetId: "wp-png", name: "Hill" },
+          { id: "cw-url", kind: "url", url: "https://cdn.example.org/sky.webp", mediaType: "image", name: "Sky" },
+        ],
+      },
+      expectedVersion: 2,
+    },
+  });
+  assert.ok(savedGallery.ok);
+  const gotGallery = await rpc({ method: "getPreferences", args: {} });
+  assert.ok(gotGallery.ok && gotGallery.result.method === "getPreferences");
+  assert.equal(gotGallery.result.data?.customWallpapers.length, 2);
+  assert.equal(gotGallery.result.data?.customWallpapers[0]?.id, "cw-png");
+
+  // Finding 10 guard: deleting an asset referenced by customWallpapers is blocked by preference_assets FK (409),
+  // and concurrent asset deletion right before db.batch commits cannot leave dangling preference references!
+  const blockedDelete = await app.request(
+    "http://worker/rpc/v1/assets/wp-png",
+    { method: "DELETE", headers },
+    env,
+  );
+  assert.equal(blockedDelete.status, 409);
+  assert.equal(
+    (await app.request("http://worker/rpc/v1/assets/wp-png", { headers }, env)).status,
+    200,
+    "referenced wallpaper asset must remain readable",
+  );
+
+  // Concurrent delete right before db.batch commits: atomic SQLite batch must reject the save cleanly.
+  const racePng = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 99, 100]).buffer;
+  const raceSha = await sha256(racePng);
+  assert.equal(
+    (
+      await app.request(
+        "http://worker/rpc/v1/assets/wp-race",
+        {
+          method: "PUT",
+          headers: { ...headers, "Content-Type": "image/png", "X-Difu-Sha256": raceSha },
+          body: racePng,
+        },
+        env,
+      )
+    ).status,
+    200,
+  );
+  const origBatch = env.DB.batch.bind(env.DB);
+  let injectConcurrentDelete = true;
+  env.DB.batch = async (stmts) => {
+    if (injectConcurrentDelete && stmts.length > 3) {
+      injectConcurrentDelete = false;
+      sqlite.prepare("DELETE FROM assets WHERE id='wp-race'").run();
+    }
+    return origBatch(stmts);
+  };
+  const racedSave = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: {
+        ...defaultPreferences,
+        customWallpapers: [{ id: "cw-race", kind: "asset", assetId: "wp-race", name: "Race" }],
+      },
+      expectedVersion: 3,
+    },
+  });
+  env.DB.batch = origBatch;
+  assert.equal(racedSave.ok, false);
+  if (!racedSave.ok) assert.equal(racedSave.code, "INVALID_COMMAND");
+
+  // Removing wp-png from customWallpapers releases preference_assets FK so DELETE succeeds cleanly.
+  const clearedGallery = await rpc({
+    method: "setPreferences",
+    args: {
+      preferences: { ...defaultPreferences, customWallpapers: [] },
+      expectedVersion: 3,
+    },
+  });
+  assert.ok(clearedGallery.ok);
+  const allowedDelete = await app.request(
+    "http://worker/rpc/v1/assets/wp-png",
+    { method: "DELETE", headers },
+    env,
+  );
+  assert.equal(allowedDelete.status, 200);
 });
 
 test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt matches default pill retry and rejects bare", async (t) => {
@@ -477,7 +640,7 @@ test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt 
   const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
   await app.request("http://worker/rpc/v1/meta", { headers }, env);
 
-  const { dockLabelStyle: _omit, ...legacyBase } = defaultPreferences;
+  const { dockLabelStyle: _omit, customWallpapers: _omitCw, ...legacyBase } = defaultPreferences;
   const legacyOp = {
     method: "setPreferences",
     args: {
@@ -532,7 +695,7 @@ test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt 
   const storedRow = sqlite.prepare("SELECT doc FROM user_preferences WHERE id='preferences'").get() as { doc: string };
   assert.equal(JSON.parse(storedRow.doc).version, 1, "idempotent replay must not re-execute mutation");
 
-  // 3) Changing dockLabelStyle to "bare" under the same idempotencyKey MUST fail with VERSION_CONFLICT.
+  // 3) Changing dockLabelStyle to "bare" or adding customWallpapers under the same idempotencyKey MUST fail with VERSION_CONFLICT.
   const retryBare = await callRaw([
     {
       method: "setPreferences",
@@ -544,6 +707,22 @@ test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt 
   ]);
   assert.equal(retryBare.ok, false);
   if (!retryBare.ok) assert.equal(retryBare.code, "VERSION_CONFLICT");
+
+  const retryWithGallery = await callRaw([
+    {
+      method: "setPreferences",
+      args: {
+        preferences: {
+          ...defaultPreferences,
+          displayStyle: "card",
+          customWallpapers: [{ id: "cw-diff", kind: "url", url: "https://cdn.example.org/x.png", mediaType: "image", name: "" }],
+        },
+        expectedVersion: null,
+      },
+    },
+  ]);
+  assert.equal(retryWithGallery.ok, false);
+  if (!retryWithGallery.ok) assert.equal(retryWithGallery.code, "VERSION_CONFLICT");
 });
 
 test("PUT /rpc/v1/assets/:id fast-path skips R2 writes, validates native sha256 without get readback, and handles concurrent races", async (t) => {

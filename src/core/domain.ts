@@ -259,6 +259,83 @@ export const builtInSearchEngines = [
   { id: "github", name: "GitHub", template: "https://github.com/search?q=%s" },
 ];
 const wallpaperHex = z.string().regex(/^#[0-9a-fA-F]{6}$/);
+
+export function isSafeJsonbText(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0) return false;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sanitizeWallpaperName(raw: string, maxUnits = 64): string {
+  let cleaned = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cleaned += raw.slice(i, i + 2);
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    cleaned += raw[i]!;
+  }
+  const trimmed = cleaned.trim();
+  if (trimmed.length <= maxUnits) return trimmed;
+  let out = "";
+  for (const ch of trimmed) {
+    if (out.length + ch.length > maxUnits) break;
+    out += ch;
+  }
+  return out.trimEnd();
+}
+
+const httpsWallpaperUrl = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .refine((value) => {
+    try {
+      const u = new URL(value);
+      return u.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, "Use an HTTPS URL");
+const wallpaperName = z
+  .string()
+  .trim()
+  .max(64)
+  .refine(isSafeJsonbText, "Wallpaper name contains unsupported characters")
+  .default("");
+export const CustomWallpaper = z.discriminatedUnion("kind", [
+  z.strictObject({
+    id: Id,
+    kind: z.literal("asset"),
+    assetId: Id,
+    name: wallpaperName,
+  }),
+  z.strictObject({
+    id: Id,
+    kind: z.literal("url"),
+    url: httpsWallpaperUrl,
+    mediaType: z.enum(["image", "video"]).default("image"),
+    name: wallpaperName,
+  }),
+]);
+export type CustomWallpaper = z.infer<typeof CustomWallpaper>;
 export const CustomGradient = z.strictObject({
   id: Id,
   name: z.string().trim().min(1).max(64),
@@ -283,14 +360,7 @@ export const Wallpaper = z.discriminatedUnion("kind", [
   }),
   z.strictObject({
     kind: z.literal("url"),
-    url: z.string().trim().min(1).max(2048).refine(value => {
-      try {
-        const u = new URL(value);
-        return u.protocol === "https:";
-      } catch {
-        return false;
-      }
-    }, "Use an HTTPS URL"),
+    url: httpsWallpaperUrl,
     mediaType: z.enum(["image", "video"]).default("image"),
     blurPx: z.int().min(0).max(32).default(0),
     dimOpacity: z.number().min(0).max(0.75).default(0.12),
@@ -350,6 +420,20 @@ export const UserPreferences = z.strictObject({
       (items) => new Set(items.map((i) => i.id)).size === items.length,
       "Custom gradient IDs must be unique",
     )
+    .default([]),
+  customWallpapers: z
+    .array(CustomWallpaper)
+    .max(8)
+    .refine((items) => {
+      if (new Set(items.map((i) => i.id)).size !== items.length) return false;
+      const targets = new Set<string>();
+      for (const item of items) {
+        const key = item.kind === "asset" ? `asset:${item.assetId}` : `url:${item.url}`;
+        if (targets.has(key)) return false;
+        targets.add(key);
+      }
+      return true;
+    }, "Custom wallpaper IDs and targets must be unique")
     .default([]),
   searchEngines: z.array(SearchEngine).max(64).refine(engines => {
     const ids=new Set(engines.map(e=>e.id));

@@ -75,6 +75,7 @@ export async function ensureSchema(db: Database) {
           ")",
       ),
       "CREATE TABLE IF NOT EXISTS bookmark_tags (bookmark_id TEXT REFERENCES bookmarks(id) ON DELETE CASCADE,tag_id TEXT REFERENCES tags(id),PRIMARY KEY(bookmark_id,tag_id))",
+      "CREATE TABLE IF NOT EXISTS preference_assets (asset_id TEXT PRIMARY KEY NOT NULL REFERENCES assets(id))",
       "CREATE TABLE IF NOT EXISTS batch_receipts (id TEXT PRIMARY KEY, digest TEXT NOT NULL)",
       "CREATE INDEX IF NOT EXISTS bookmark_position ON bookmarks(sort_key,id)",
       "CREATE INDEX IF NOT EXISTS tag_bookmarks ON bookmark_tags(tag_id,bookmark_id)",
@@ -98,20 +99,27 @@ const order: Record<Table, string> = {
 };
 const select = (table: Table) => "SELECT doc FROM " + table + " ORDER BY " + order[table];
 function serializePreferencesDoc(prefs: NonNullable<WorkspaceData["preferences"]>): string {
-  if (prefs.dockLabelStyle === "pill") {
-    const { dockLabelStyle: _omit, ...legacy } = prefs;
-    return JSON.stringify(legacy);
-  }
-  return JSON.stringify(prefs);
+  const omitDock = prefs.dockLabelStyle === "pill";
+  const omitCustomWallpapers = Array.isArray(prefs.customWallpapers) && prefs.customWallpapers.length === 0;
+  if (!omitDock && !omitCustomWallpapers) return JSON.stringify(prefs);
+  const legacy: Record<string, unknown> = { ...prefs };
+  if (omitDock) delete legacy.dockLabelStyle;
+  if (omitCustomWallpapers) delete legacy.customWallpapers;
+  return JSON.stringify(legacy);
 }
 
 function formatPreferencesForWire(raw: string): NonNullable<WorkspaceData["preferences"]> {
-  const parsed = JSON.parse(raw) as NonNullable<WorkspaceData["preferences"]> & { dockLabelStyle?: string };
-  if (parsed.dockLabelStyle === "pill") {
-    const { dockLabelStyle: _omit, ...legacy } = parsed;
-    return legacy as NonNullable<WorkspaceData["preferences"]>;
-  }
-  return parsed;
+  const parsed = JSON.parse(raw) as NonNullable<WorkspaceData["preferences"]> & {
+    dockLabelStyle?: string;
+    customWallpapers?: unknown[];
+  };
+  const omitDock = parsed.dockLabelStyle === "pill";
+  const omitCustomWallpapers = Array.isArray(parsed.customWallpapers) && parsed.customWallpapers.length === 0;
+  if (!omitDock && !omitCustomWallpapers) return parsed;
+  const legacy: Record<string, unknown> = { ...parsed };
+  if (omitDock) delete legacy.dockLabelStyle;
+  if (omitCustomWallpapers) delete legacy.customWallpapers;
+  return legacy as NonNullable<WorkspaceData["preferences"]>;
 }
 
 export async function readWorkspace(db: Database) {
@@ -166,6 +174,7 @@ async function persist(
   if (resetReceipts) {
     for (const table of [
       "bookmark_tags",
+      "preference_assets",
       "bookmarks",
       "folders",
       "groups",
@@ -185,12 +194,16 @@ async function persist(
     const removed = [...old.keys()].filter(
       (id) => !next.has(id) || (table === "tags" && old.get(id) !== next.get(id)),
     );
-    if (removed.length)
+    if (removed.length) {
+      if (table === "user_preferences") {
+        statements.push(db.prepare("DELETE FROM preference_assets"));
+      }
       statements.push(
         db
           .prepare("DELETE FROM " + table + " WHERE id IN (SELECT value FROM json_each(?))")
           .bind(JSON.stringify(removed)),
       );
+    }
     for (let i = 0; i < changed.length; i += 100) {
       const batch = changed.slice(i, i + 100);
       const rows = JSON.stringify(batch);
@@ -233,18 +246,31 @@ async function persist(
         }
       }
       if (table === "user_preferences") {
-        const refs = batch.flatMap(([, doc]) => {
-          const wp = JSON.parse(doc).wallpaper;
-          return wp?.kind === "asset" && typeof wp.assetId === "string" ? [wp.assetId] : [];
-        });
-        if (refs.length) {
-          const n = await db
-            .prepare(
-              "SELECT count(*) AS n FROM assets WHERE id IN (SELECT value FROM json_each(?)) AND content_type IN ('image/png','image/webp','image/jpeg','image/svg+xml')",
-            )
-            .bind(JSON.stringify(refs))
-            .first<{ n: number }>();
-          if (n?.n !== new Set(refs).size) throw new WorkspaceError("INVALID_COMMAND");
+        const refs = new Set<string>();
+        for (const [, doc] of batch) {
+          const parsed = JSON.parse(doc) as {
+            wallpaper?: { kind?: string; assetId?: unknown };
+            customWallpapers?: Array<{ kind?: string; assetId?: unknown }>;
+          };
+          if (parsed.wallpaper?.kind === "asset" && typeof parsed.wallpaper.assetId === "string") {
+            refs.add(parsed.wallpaper.assetId);
+          }
+          if (Array.isArray(parsed.customWallpapers)) {
+            for (const cw of parsed.customWallpapers) {
+              if (cw?.kind === "asset" && typeof cw.assetId === "string") refs.add(cw.assetId);
+            }
+          }
+        }
+        statements.push(db.prepare("DELETE FROM preference_assets"));
+        if (refs.size > 0) {
+          // Enforce asset existence, wallpaper MIME allowlist, and FK protection atomically inside db.batch().
+          statements.push(
+            db
+              .prepare(
+                "INSERT INTO preference_assets(asset_id) SELECT CASE WHEN EXISTS (SELECT 1 FROM assets WHERE id=value AND content_type IN ('image/png','image/webp','image/jpeg','image/svg+xml')) THEN value ELSE NULL END FROM json_each(?)",
+              )
+              .bind(JSON.stringify([...refs])),
+          );
         }
       }
     }

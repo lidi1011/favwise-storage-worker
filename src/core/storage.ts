@@ -83,19 +83,22 @@ export type BatchPlanOperation = Extract<
 
 /**
  * Canonical receipt serialization for applyBatchPlan idempotency digests.
- * Strips default `dockLabelStyle: "pill"` on `setPreferences` operations so
- * retries of pre-preferences-v3 batches match their stored receipt digest
- * while explicit `"bare"` remains distinct.
+ * Strips default `dockLabelStyle: "pill"` and empty `customWallpapers: []` on
+ * `setPreferences` operations so retries of pre-preferences-v3/v4 batches match
+ * their stored receipt digest while explicit non-default values remain distinct.
  */
 export function serializeBatchOperationsForReceipt(
   operations: ReadonlyArray<BatchPlanOperation>,
 ): string {
   return JSON.stringify(
     operations.map((op) => {
-      if (op.method !== "setPreferences" || op.args.preferences.dockLabelStyle !== "pill") {
-        return op;
-      }
-      const { dockLabelStyle: _omit, ...legacyPreferences } = op.args.preferences;
+      if (op.method !== "setPreferences") return op;
+      const omitDock = op.args.preferences.dockLabelStyle === "pill";
+      const omitCustomWallpapers = op.args.preferences.customWallpapers.length === 0;
+      if (!omitDock && !omitCustomWallpapers) return op;
+      const legacyPreferences: Record<string, unknown> = { ...op.args.preferences };
+      if (omitDock) delete legacyPreferences.dockLabelStyle;
+      if (omitCustomWallpapers) delete legacyPreferences.customWallpapers;
       return {
         ...op,
         args: {

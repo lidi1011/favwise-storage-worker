@@ -26,6 +26,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     nextOffset: number | null;
   };
   assert.equal("dockLabelStyle" in (exportedPage.snapshot.preferences ?? {}), false);
+  assert.equal("customWallpapers" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.deepEqual(
     { ...exportedPage, snapshot: Snapshot.parse(exportedPage.snapshot) },
     { snapshot, revision: 1, nextOffset: null },
@@ -112,4 +113,50 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   const get1 = await app.request("http://worker/rpc/v1/assets/d1-icon", { headers }, env);
   assert.equal(get1.status, 200);
   assert.equal(await sha256(await get1.arrayBuffer()), hash);
+
+  // Real D1 preferences-v4: customWallpapers asset validation, persistence, and wire round-trip.
+  await assert.rejects(
+    () =>
+      execute(db, {
+        method: "setPreferences",
+        args: {
+          preferences: {
+            ...defaultPreferences,
+            customWallpapers: [{ id: "cw-missing", kind: "asset", assetId: "does-not-exist", name: "" }],
+          },
+          expectedVersion: 1,
+        },
+      }),
+    /INVALID_COMMAND/,
+  );
+  await execute(db, {
+    method: "setPreferences",
+    args: {
+      preferences: {
+        ...defaultPreferences,
+        customWallpapers: [
+          { id: "cw-d1-asset", kind: "asset", assetId: "d1-icon", name: "D1 Photo" },
+          { id: "cw-d1-url", kind: "url", url: "https://cdn.example.org/d1.webp", mediaType: "image", name: "D1 URL" },
+        ],
+      },
+      expectedVersion: 1,
+    },
+  });
+  const d1PageAfterGallery = (await execute(db, { method: "exportPage", args: { offset: 0 } })) as {
+    snapshot: { preferences: Record<string, unknown> | null };
+  };
+  assert.equal("customWallpapers" in (d1PageAfterGallery.snapshot.preferences ?? {}), true);
+  const parsedD1Prefs = Snapshot.parse(d1PageAfterGallery.snapshot).preferences;
+  assert.equal(parsedD1Prefs?.customWallpapers.length, 2);
+  assert.equal(parsedD1Prefs?.customWallpapers[0]?.id, "cw-d1-asset");
+
+  // Real D1 FK protection: referenced wallpaper asset cannot be deleted until removed from preferences.
+  const delRef = await app.request("http://worker/rpc/v1/assets/d1-icon", { method: "DELETE", headers }, env);
+  assert.equal(delRef.status, 409);
+  await execute(db, {
+    method: "setPreferences",
+    args: { preferences: { ...defaultPreferences, customWallpapers: [] }, expectedVersion: 2 },
+  });
+  const delAfterUnref = await app.request("http://worker/rpc/v1/assets/d1-icon", { method: "DELETE", headers }, env);
+  assert.equal(delAfterUnref.status, 200);
 });
