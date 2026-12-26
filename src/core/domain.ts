@@ -502,6 +502,7 @@ export const UserPreferences = z.strictObject({
   version: Version, locale: LocalePreference, displayStyle: DisplayStyle,
   groupLayout: z.preprocess((v) => (v === "top" ? "left" : v), z.enum(["left", "right"])),
   dockLabelStyle: DockLabelStyle.default("pill"),
+  dockAutoHide: z.boolean().default(false),
   textScale: TextScale.default("md"),
   themeId: Id, showSearch: z.boolean(),
   openInNewTab: z.boolean(),

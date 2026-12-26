@@ -431,7 +431,7 @@ test("RPC /rpc/v1/meta advertises preferences-v3 and round-trips dockLabelStyle"
 
   // Finding 1 guard: default dockLabelStyle "pill" and empty customWallpapers [] (or omitted by legacy API)
   // are omitted on wire across getPreferences, exportPage, exportSnapshot, and readWorkspace so pre-v3/v4 strict APIs never 502.
-  const { dockLabelStyle: _omit, customWallpapers: _omitCw, textScale: _omitTs, ...legacyPrefs } = defaultPreferences;
+  const { dockLabelStyle: _omit, dockAutoHide: _omitDah, customWallpapers: _omitCw, textScale: _omitTs, ...legacyPrefs } = defaultPreferences;
   const legacyWriteRes = await app.request(
     "http://worker/rpc/v1/execute",
     {
@@ -649,7 +649,7 @@ test("cross-version applyBatchPlan receipt guard: legacy setPreferences receipt 
   const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
   await app.request("http://worker/rpc/v1/meta", { headers }, env);
 
-  const { dockLabelStyle: _omit, customWallpapers: _omitCw, textScale: _omitTs, ...legacyBase } = defaultPreferences;
+  const { dockLabelStyle: _omit, dockAutoHide: _omitDah, customWallpapers: _omitCw, textScale: _omitTs, ...legacyBase } = defaultPreferences;
   const legacyOp = {
     method: "setPreferences",
     args: {
@@ -1432,7 +1432,7 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
   );
 });
 
-test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fields on disk/wire, and round-trips custom values", async (t) => {
+test("RPC advertises bookmark-icon-style-v1, preferences-v5 & preferences-v6, omits default fields on disk/wire, and round-trips custom values", async (t) => {
   const { env, sqlite } = localBindings();
   t.after(() => sqlite.close());
   const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
@@ -1441,6 +1441,7 @@ test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fiel
   ).json()) as { capabilities: string[] };
   assert.ok(meta.capabilities.includes("bookmark-icon-style-v1"));
   assert.ok(meta.capabilities.includes("preferences-v5"));
+  assert.ok(meta.capabilities.includes("preferences-v6"));
 
   const rawCall = async (command: Record<string, unknown>) =>
     (await (
@@ -1495,6 +1496,7 @@ test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fiel
     (sqlite.prepare("SELECT doc FROM user_preferences WHERE id='preferences'").get() as { doc: string }).doc,
   ) as Record<string, unknown>;
   assert.equal("textScale" in storedPrefRow, false);
+  assert.equal("dockAutoHide" in storedPrefRow, false);
 
   // Wire omission verified across readWorkspace, exportPage, exportKeysetPage, listBookmarks, getBookmarksById, getPreferences
   const checkBmPair = (items: Array<Record<string, unknown>>, label: string) => {
@@ -1510,18 +1512,21 @@ test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fiel
   };
   checkBmPair(rw.snapshot.bookmarks, "readWorkspace");
   assert.equal("textScale" in rw.snapshot.preferences, false);
+  assert.equal("dockAutoHide" in rw.snapshot.preferences, false);
 
   const ep = (await rawCall({ method: "exportPage", args: { offset: 0 } })).result!.data as {
     snapshot: { bookmarks: Array<Record<string, unknown>>; preferences: Record<string, unknown> };
   };
   checkBmPair(ep.snapshot.bookmarks, "exportPage");
   assert.equal("textScale" in ep.snapshot.preferences, false);
+  assert.equal("dockAutoHide" in ep.snapshot.preferences, false);
 
   const kp = (await rawCall({ method: "exportKeysetPage", args: {} })).result!.data as {
     snapshot: { bookmarks: Array<Record<string, unknown>>; preferences: Record<string, unknown> };
   };
   checkBmPair(kp.snapshot.bookmarks, "exportKeysetPage");
   assert.equal("textScale" in kp.snapshot.preferences, false);
+  assert.equal("dockAutoHide" in kp.snapshot.preferences, false);
 
   const lb = (await rawCall({ method: "listBookmarks", args: {} })).result!.data as {
     items: Array<Record<string, unknown>>;
@@ -1534,17 +1539,50 @@ test("RPC advertises bookmark-icon-style-v1 & preferences-v5, omits default fiel
 
   const gp = (await rawCall({ method: "getPreferences", args: {} })).result!.data as Record<string, unknown>;
   assert.equal("textScale" in gp, false);
+  assert.equal("dockAutoHide" in gp, false);
 
-  // Non-default textScale ("xl") persists and round-trips cleanly
+  // Non-default textScale ("xl") and dockAutoHide (true) persist and round-trip cleanly
   assert.equal(
     (
       await rawCall({
         method: "setPreferences",
-        args: { preferences: { ...defaultPreferences, textScale: "xl" }, expectedVersion: 1 },
+        args: { preferences: { ...defaultPreferences, textScale: "xl", dockAutoHide: true }, expectedVersion: 1 },
       })
     ).ok,
     true,
   );
   const gpXl = (await rawCall({ method: "getPreferences", args: {} })).result!.data as Record<string, unknown>;
   assert.equal(gpXl.textScale, "xl");
+  assert.equal(gpXl.dockAutoHide, true);
+
+  // Reverting dockAutoHide back to false omits it on disk and wire again
+  assert.equal(
+    (
+      await rawCall({
+        method: "setPreferences",
+        args: { preferences: { ...defaultPreferences, textScale: "xl", dockAutoHide: false }, expectedVersion: 2 },
+      })
+    ).ok,
+    true,
+  );
+  const gpReverted = (await rawCall({ method: "getPreferences", args: {} })).result!.data as Record<string, unknown>;
+  assert.equal("dockAutoHide" in gpReverted, false);
+
+  // Reject invalid non-boolean dockAutoHide at RPC validation boundary
+  const badAutoHideRes = await app.request(
+    "http://worker/rpc/v1/execute",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        protocolVersion: 1,
+        command: {
+          method: "setPreferences",
+          args: { preferences: { ...defaultPreferences, dockAutoHide: "yes" }, expectedVersion: 3 },
+        },
+      }),
+    },
+    env,
+  );
+  assert.equal(badAutoHideRes.status, 400);
 });

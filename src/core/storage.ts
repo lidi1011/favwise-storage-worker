@@ -100,8 +100,8 @@ export type BatchPlanOperation = Extract<
 /**
  * Canonical receipt serialization for applyBatchPlan idempotency digests.
  * Strips default `iconBg: null` and `iconScale: 100` on bookmark writes, and
- * default `dockLabelStyle: "pill"`, empty `customWallpapers: []`, and default
- * `textScale: "md"` on `setPreferences` operations so retries across upgrades
+ * default `dockLabelStyle: "pill"`, `dockAutoHide: false`, empty `customWallpapers: []`,
+ * and default `textScale: "md"` on `setPreferences` operations so retries across upgrades
  * match their stored receipt digest while explicit non-default values stay distinct.
  */
 export function serializeBatchOperationsForReceipt(
@@ -126,11 +126,13 @@ export function serializeBatchOperationsForReceipt(
       }
       if (op.method === "setPreferences") {
         const omitDock = op.args.preferences.dockLabelStyle === "pill";
+        const omitDockAutoHide = op.args.preferences.dockAutoHide === false;
         const omitCustomWallpapers = op.args.preferences.customWallpapers.length === 0;
         const omitTextScale = op.args.preferences.textScale === "md";
-        if (!omitDock && !omitCustomWallpapers && !omitTextScale) return op;
+        if (!omitDock && !omitDockAutoHide && !omitCustomWallpapers && !omitTextScale) return op;
         const legacyPreferences: Record<string, unknown> = { ...op.args.preferences };
         if (omitDock) delete legacyPreferences.dockLabelStyle;
+        if (omitDockAutoHide) delete legacyPreferences.dockAutoHide;
         if (omitCustomWallpapers) delete legacyPreferences.customWallpapers;
         if (omitTextScale) delete legacyPreferences.textScale;
         return {

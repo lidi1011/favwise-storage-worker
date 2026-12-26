@@ -46,6 +46,7 @@ const WORKER_CAPABILITIES = [
   "preferences-v3",
   "preferences-v4",
   "preferences-v5",
+  "preferences-v6",
   "folder-move-v1",
   "bookmark-url-v2",
   "bookmark-icon-style-v1",

@@ -26,6 +26,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     nextOffset: number | null;
   };
   assert.equal("dockLabelStyle" in (exportedPage.snapshot.preferences ?? {}), false);
+  assert.equal("dockAutoHide" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.equal("customWallpapers" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.equal("textScale" in (exportedPage.snapshot.preferences ?? {}), false);
   assert.deepEqual(
@@ -307,7 +308,11 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   );
   assert.equal(await execute(db, { method: "getRevision", args: {} }), revBeforeMax);
 
-  // Real D1 bookmark-icon-style-v1 & preferences-v5: default omission on wire + non-default round-trip
+  // Real D1 bookmark-icon-style-v1, preferences-v5 & preferences-v6: default omission on wire + non-default round-trip
+  const d1Meta = (await (
+    await app.request("http://worker/rpc/v1/meta", { headers }, env)
+  ).json()) as { capabilities: string[] };
+  assert.ok(d1Meta.capabilities.includes("preferences-v6"));
   await execute(db, {
     method: "createBookmark",
     args: {
@@ -322,7 +327,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   });
   await execute(db, {
     method: "setPreferences",
-    args: { preferences: { ...defaultPreferences, textScale: "lg" }, expectedVersion: 1 },
+    args: { preferences: { ...defaultPreferences, textScale: "lg", dockAutoHide: true }, expectedVersion: 1 },
   });
   const d1ById = (await execute(db, {
     method: "getBookmarksById",
@@ -336,4 +341,11 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   assert.equal(d1Styled.iconScale, 70);
   const d1Prefs = (await execute(db, { method: "getPreferences", args: {} })) as Record<string, unknown>;
   assert.equal(d1Prefs.textScale, "lg");
+  assert.equal(d1Prefs.dockAutoHide, true);
+  await execute(db, {
+    method: "setPreferences",
+    args: { preferences: { ...defaultPreferences, textScale: "lg", dockAutoHide: false }, expectedVersion: 2 },
+  });
+  const d1PrefsFalse = (await execute(db, { method: "getPreferences", args: {} })) as Record<string, unknown>;
+  assert.equal("dockAutoHide" in d1PrefsFalse, false);
 });

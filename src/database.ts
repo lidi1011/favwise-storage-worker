@@ -104,13 +104,15 @@ const order: Record<Table, string> = {
 const select = (table: Table) => "SELECT doc FROM " + table + " ORDER BY " + order[table];
 function serializePreferencesDoc(prefs: NonNullable<WorkspaceData["preferences"]>): string {
   const omitDock = prefs.dockLabelStyle === "pill" || prefs.dockLabelStyle === undefined;
+  const omitDockAutoHide = prefs.dockAutoHide === false || prefs.dockAutoHide === undefined;
   const omitCustomWallpapers =
     prefs.customWallpapers === undefined ||
     (Array.isArray(prefs.customWallpapers) && prefs.customWallpapers.length === 0);
   const omitTextScale = prefs.textScale === "md" || prefs.textScale === undefined;
-  if (!omitDock && !omitCustomWallpapers && !omitTextScale) return JSON.stringify(prefs);
+  if (!omitDock && !omitDockAutoHide && !omitCustomWallpapers && !omitTextScale) return JSON.stringify(prefs);
   const legacy: Record<string, unknown> = { ...prefs };
   if (omitDock) delete legacy.dockLabelStyle;
+  if (omitDockAutoHide) delete legacy.dockAutoHide;
   if (omitCustomWallpapers) delete legacy.customWallpapers;
   if (omitTextScale) delete legacy.textScale;
   return JSON.stringify(legacy);
@@ -119,15 +121,18 @@ function serializePreferencesDoc(prefs: NonNullable<WorkspaceData["preferences"]
 function formatPreferencesForWire(raw: string): NonNullable<WorkspaceData["preferences"]> {
   const parsed = JSON.parse(raw) as NonNullable<WorkspaceData["preferences"]> & {
     dockLabelStyle?: string;
+    dockAutoHide?: boolean;
     customWallpapers?: unknown[];
     textScale?: string;
   };
   const omitDock = parsed.dockLabelStyle === "pill";
+  const omitDockAutoHide = parsed.dockAutoHide === false;
   const omitCustomWallpapers = Array.isArray(parsed.customWallpapers) && parsed.customWallpapers.length === 0;
   const omitTextScale = parsed.textScale === "md";
-  if (!omitDock && !omitCustomWallpapers && !omitTextScale) return parsed;
+  if (!omitDock && !omitDockAutoHide && !omitCustomWallpapers && !omitTextScale) return parsed;
   const legacy: Record<string, unknown> = { ...parsed };
   if (omitDock) delete legacy.dockLabelStyle;
+  if (omitDockAutoHide) delete legacy.dockAutoHide;
   if (omitCustomWallpapers) delete legacy.customWallpapers;
   if (omitTextScale) delete legacy.textScale;
   return legacy as NonNullable<WorkspaceData["preferences"]>;
