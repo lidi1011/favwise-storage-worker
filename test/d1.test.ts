@@ -59,6 +59,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
         iconAsset: null,
         iconBg: null,
         iconScale: 100,
+        iconTextMode: "initial" as const,
         groupId: "g",
         folderId: "f1",
         tagIds: ["t1"],
@@ -194,6 +195,7 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
     iconAsset: null,
     iconBg: null,
     iconScale: 100,
+    iconTextMode: "initial" as const,
     groupId: "g",
     folderId: null,
     tagIds: ["t1"],
@@ -308,11 +310,13 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   );
   assert.equal(await execute(db, { method: "getRevision", args: {} }), revBeforeMax);
 
-  // Real D1 bookmark-icon-style-v1, preferences-v5 & preferences-v6: default omission on wire + non-default round-trip
+  // Real D1 bookmark-icon-style-v1/v2, preferences-v5 & preferences-v6: default omission on wire + non-default round-trip
   const d1Meta = (await (
     await app.request("http://worker/rpc/v1/meta", { headers }, env)
   ).json()) as { capabilities: string[] };
   assert.ok(d1Meta.capabilities.includes("preferences-v6"));
+  assert.ok(d1Meta.capabilities.includes("bookmark-icon-style-v1"));
+  assert.ok(d1Meta.capabilities.includes("bookmark-icon-style-v2"));
   await execute(db, {
     method: "createBookmark",
     args: {
@@ -322,6 +326,20 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
         sortKey: "z1",
         iconBg: "#6482ae",
         iconScale: 70,
+        iconTextMode: "initial",
+      },
+    },
+  });
+  await execute(db, {
+    method: "createBookmark",
+    args: {
+      bookmark: {
+        ...bulkBookmarks[0]!,
+        id: "d1-bm-v2",
+        sortKey: "z2",
+        iconBg: "transparent",
+        iconScale: 70,
+        iconTextMode: "double",
       },
     },
   });
@@ -331,14 +349,20 @@ test("Wrangler local D1 accepts snapshot imports and paginated collection querie
   });
   const d1ById = (await execute(db, {
     method: "getBookmarksById",
-    args: { ids: ["d1-bm-000", "d1-bm-styled"] },
+    args: { ids: ["d1-bm-000", "d1-bm-styled", "d1-bm-v2"] },
   })) as Array<Record<string, unknown>>;
   const d1Def = d1ById.find((b) => b.id === "d1-bm-000")!;
   const d1Styled = d1ById.find((b) => b.id === "d1-bm-styled")!;
+  const d1V2 = d1ById.find((b) => b.id === "d1-bm-v2")!;
   assert.equal("iconBg" in d1Def, false);
   assert.equal("iconScale" in d1Def, false);
+  assert.equal("iconTextMode" in d1Def, false);
   assert.equal(d1Styled.iconBg, "#6482ae");
   assert.equal(d1Styled.iconScale, 70);
+  assert.equal("iconTextMode" in d1Styled, false);
+  assert.equal(d1V2.iconBg, "transparent");
+  assert.equal(d1V2.iconScale, 70);
+  assert.equal(d1V2.iconTextMode, "double");
   const d1Prefs = (await execute(db, { method: "getPreferences", args: {} })) as Record<string, unknown>;
   assert.equal(d1Prefs.textScale, "lg");
   assert.equal(d1Prefs.dockAutoHide, true);

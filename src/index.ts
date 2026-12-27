@@ -50,6 +50,7 @@ const WORKER_CAPABILITIES = [
   "folder-move-v1",
   "bookmark-url-v2",
   "bookmark-icon-style-v1",
+  "bookmark-icon-style-v2",
   "export-keyset-v1",
   "visit-fast-v1",
 ];

@@ -237,6 +237,7 @@ export function isAutoPreviewBookmarkUrl(value: string): boolean {
 export const IconBg = z
   .union([
     z.literal("theme"),
+    z.literal("transparent"),
     z
       .string()
       .regex(/^#[0-9a-fA-F]{6}$/)
@@ -247,6 +248,46 @@ export const IconBg = z
 export type IconBg = z.infer<typeof IconBg>;
 export const IconScale = z.int().min(50).max(140).default(100);
 export type IconScale = z.infer<typeof IconScale>;
+export const IconTextMode = z.enum(["initial", "double"]).default("initial");
+export type IconTextMode = z.infer<typeof IconTextMode>;
+
+let graphemeSegmenter: Intl.Segmenter | null | undefined;
+
+export function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (graphemeSegmenter === undefined) {
+    graphemeSegmenter =
+      typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+        ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+  }
+  if (graphemeSegmenter) {
+    const out: string[] = [];
+    for (const part of graphemeSegmenter.segment(text)) {
+      out.push(part.segment);
+    }
+    return out;
+  }
+  return Array.from(text);
+}
+
+export function resolveIconGlyphText(
+  title: string,
+  mode: "initial" | "double" = "initial",
+): string {
+  const trimmed = title.trim();
+  if (!trimmed) return "·";
+  const maxGlyphs = mode === "double" ? 2 : 1;
+  const picked: string[] = [];
+  for (const seg of splitGraphemes(trimmed)) {
+    if (/^\s+$/.test(seg)) continue;
+    picked.push(seg);
+    if (picked.length >= maxGlyphs) break;
+  }
+  if (picked.length === 0) return "·";
+  const upper = picked.join("").toLocaleUpperCase();
+  return splitGraphemes(upper).slice(0, maxGlyphs).join("") || "·";
+}
 
 export const builtInIconColors: ReadonlyArray<{
   hex: string;
@@ -322,7 +363,7 @@ export function contrastIconText(hex: string): "#ffffff" | "#1e2430" {
 
 export const Bookmark = z.strictObject({
   ...ordered, url: StoredBookmarkUrl, title: name, summary: z.string().max(2048),
-  iconAsset: Id.nullable(), iconBg: IconBg, iconScale: IconScale,
+  iconAsset: Id.nullable(), iconBg: IconBg, iconScale: IconScale, iconTextMode: IconTextMode,
   groupId: Id.nullable(), folderId: Id.nullable(),
   tagIds: z.array(Id).refine(ids=>new Set(ids).size===ids.length), clickCount: z.int().nonnegative(),
   createdAt: IsoTimestamp, updatedAt: IsoTimestamp,

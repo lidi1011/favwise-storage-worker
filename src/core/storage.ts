@@ -99,7 +99,7 @@ export type BatchPlanOperation = Extract<
 
 /**
  * Canonical receipt serialization for applyBatchPlan idempotency digests.
- * Strips default `iconBg: null` and `iconScale: 100` on bookmark writes, and
+ * Strips default `iconBg: null`, `iconScale: 100`, and `iconTextMode: "initial"` on bookmark writes, and
  * default `dockLabelStyle: "pill"`, `dockAutoHide: false`, empty `customWallpapers: []`,
  * and default `textScale: "md"` on `setPreferences` operations so retries across upgrades
  * match their stored receipt digest while explicit non-default values stay distinct.
@@ -112,10 +112,12 @@ export function serializeBatchOperationsForReceipt(
       if (op.method === "createBookmark" || op.method === "updateBookmark") {
         const omitBg = op.args.bookmark.iconBg === null;
         const omitScale = op.args.bookmark.iconScale === 100;
-        if (!omitBg && !omitScale) return op;
+        const omitTextMode = op.args.bookmark.iconTextMode === "initial";
+        if (!omitBg && !omitScale && !omitTextMode) return op;
         const legacyBookmark: Record<string, unknown> = { ...op.args.bookmark };
         if (omitBg) delete legacyBookmark.iconBg;
         if (omitScale) delete legacyBookmark.iconScale;
+        if (omitTextMode) delete legacyBookmark.iconTextMode;
         return {
           ...op,
           args: {

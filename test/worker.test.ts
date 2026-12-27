@@ -54,6 +54,7 @@ test("negotiated private Worker, transactional RPC, receipts and verified object
     iconAsset: null,
     iconBg: null,
     iconScale: 100,
+    iconTextMode: "initial" as const,
     folderId: null,
     groupId: "g",
     sortKey: "a0",
@@ -251,6 +252,7 @@ test("folder cross-group move advertises folder-move-v1, cascades child bookmark
         iconAsset: null,
         iconBg: null,
         iconScale: 100,
+        iconTextMode: "initial" as const,
         groupId: "g1",
         folderId: "f1",
         tagIds: ["t1"],
@@ -322,6 +324,7 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
           iconAsset: null,
           iconBg: null,
           iconScale: 100,
+          iconTextMode: "initial" as const,
           groupId: null,
           folderId: null,
           tagIds: [],
@@ -346,6 +349,7 @@ test("RPC createBookmark and listBookmarks support localhost, bare IPv4/IPv6, an
         iconAsset: null,
         iconBg: null,
         iconScale: 100,
+        iconTextMode: "initial" as const,
         groupId: null,
         folderId: null,
         tagIds: [],
@@ -1085,6 +1089,7 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
       iconAsset: null,
       iconBg: null,
       iconScale: 100,
+      iconTextMode: "initial" as const,
       groupId: folder ? folder.groupId : groups[i % groups.length]!.id,
       folderId: folder ? folder.id : null,
       tagIds: [tags[i % tags.length]!.id],
@@ -1375,6 +1380,7 @@ test("exportKeysetPage matches exportPage across all 5 collections, handles boun
     iconAsset: null,
     iconBg: null,
     iconScale: 100,
+    iconTextMode: "initial" as const,
     groupId: null,
     folderId: null,
     tagIds: [],
@@ -1461,6 +1467,7 @@ test("RPC advertises bookmark-icon-style-v1, preferences-v5 & preferences-v6, om
     iconAsset: null,
     iconBg: null,
     iconScale: 100,
+    iconTextMode: "initial" as const,
     groupId: null,
     folderId: null,
     tagIds: [],
@@ -1585,4 +1592,160 @@ test("RPC advertises bookmark-icon-style-v1, preferences-v5 & preferences-v6, om
     env,
   );
   assert.equal(badAutoHideRes.status, 400);
+});
+
+test("RPC advertises bookmark-icon-style-v2, omits default iconTextMode on disk/wire, and round-trips transparent & double", async (t) => {
+  const { env, sqlite } = localBindings();
+  t.after(() => sqlite.close());
+  const headers = { "X-Difu-Storage-Protocol": "1", Authorization: "Bearer " + env.STORAGE_WORKER_SECRET };
+  const meta = (await (
+    await app.request("http://worker/rpc/v1/meta", { headers }, env)
+  ).json()) as { capabilities: string[] };
+  assert.ok(meta.capabilities.includes("bookmark-icon-style-v1"));
+  assert.ok(meta.capabilities.includes("bookmark-icon-style-v2"));
+
+  const rawCall = async (command: Record<string, unknown>) =>
+    (await (
+      await app.request(
+        "http://worker/rpc/v1/execute",
+        { method: "POST", headers, body: JSON.stringify({ protocolVersion: 1, command }) },
+        env,
+      )
+    ).json()) as { ok: boolean; result?: { data: unknown }; code?: string };
+
+  const now = new Date().toISOString();
+  const baseBm = {
+    id: "bm-v2-default",
+    url: "https://default-v2.example/",
+    title: "Default",
+    summary: "",
+    iconAsset: null,
+    iconBg: null,
+    iconScale: 100,
+    iconTextMode: "initial",
+    groupId: null,
+    folderId: null,
+    tagIds: [],
+    sortKey: "a0",
+    clickCount: 0,
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const v2Bm = {
+    ...baseBm,
+    id: "bm-v2-custom",
+    url: "https://v2.example/",
+    title: "手册",
+    iconBg: "transparent",
+    iconScale: 70,
+    iconTextMode: "double",
+    sortKey: "a1",
+  };
+  assert.equal((await rawCall({ method: "createBookmark", args: { bookmark: baseBm } })).ok, true);
+  assert.equal((await rawCall({ method: "createBookmark", args: { bookmark: v2Bm } })).ok, true);
+
+  // On-disk SQLite JSON omits default iconTextMode: "initial", retains transparent + double
+  const storedDef = JSON.parse(
+    (sqlite.prepare("SELECT doc FROM bookmarks WHERE id='bm-v2-default'").get() as { doc: string }).doc,
+  ) as Record<string, unknown>;
+  assert.equal("iconTextMode" in storedDef, false);
+  const storedV2 = JSON.parse(
+    (sqlite.prepare("SELECT doc FROM bookmarks WHERE id='bm-v2-custom'").get() as { doc: string }).doc,
+  ) as Record<string, unknown>;
+  assert.equal(storedV2.iconBg, "transparent");
+  assert.equal(storedV2.iconScale, 70);
+  assert.equal(storedV2.iconTextMode, "double");
+
+  // Parameterized wire omission & v2 retention across all 4 read RPCs BEFORE reverting
+  const readRpcs: ReadonlyArray<{
+    name: string;
+    fetchBookmarks: () => Promise<Array<Record<string, unknown>>>;
+  }> = [
+    {
+      name: "readWorkspace",
+      fetchBookmarks: async () =>
+        ((await rawCall({ method: "readWorkspace", args: {} })).result!.data as {
+          snapshot: { bookmarks: Array<Record<string, unknown>> };
+        }).snapshot.bookmarks,
+    },
+    {
+      name: "exportPage",
+      fetchBookmarks: async () =>
+        ((await rawCall({ method: "exportPage", args: { offset: 0 } })).result!.data as {
+          snapshot: { bookmarks: Array<Record<string, unknown>> };
+        }).snapshot.bookmarks,
+    },
+    {
+      name: "exportKeysetPage",
+      fetchBookmarks: async () =>
+        ((await rawCall({ method: "exportKeysetPage", args: {} })).result!.data as {
+          snapshot: { bookmarks: Array<Record<string, unknown>> };
+        }).snapshot.bookmarks,
+    },
+    {
+      name: "listBookmarks",
+      fetchBookmarks: async () =>
+        ((await rawCall({ method: "listBookmarks", args: {} })).result!.data as {
+          items: Array<Record<string, unknown>>;
+        }).items,
+    },
+    {
+      name: "getBookmarksById",
+      fetchBookmarks: async () =>
+        (await rawCall({ method: "getBookmarksById", args: { ids: ["bm-v2-default", "bm-v2-custom"] } })).result!
+          .data as Array<Record<string, unknown>>,
+    },
+  ];
+  for (const rpc of readRpcs) {
+    const rows = await rpc.fetchBookmarks();
+    const defRow = rows.find((b) => b.id === "bm-v2-default");
+    const v2Row = rows.find((b) => b.id === "bm-v2-custom");
+    assert.ok(defRow, `${rpc.name} must return bm-v2-default`);
+    assert.ok(v2Row, `${rpc.name} must return bm-v2-custom`);
+    assert.equal("iconTextMode" in defRow, false, `${rpc.name} must omit default iconTextMode`);
+    assert.equal(v2Row.iconBg, "transparent", `${rpc.name} must retain iconBg: transparent`);
+    assert.equal(v2Row.iconScale, 70, `${rpc.name} must retain iconScale: 70`);
+    assert.equal(v2Row.iconTextMode, "double", `${rpc.name} must retain iconTextMode: double`);
+  }
+
+  // Reverting v2 bookmark back to initial omits iconTextMode again
+  assert.equal(
+    (
+      await rawCall({
+        method: "updateBookmark",
+        args: {
+          bookmark: { ...v2Bm, iconBg: null, iconScale: 100, iconTextMode: "initial" },
+          expectedVersion: 1,
+        },
+      })
+    ).ok,
+    true,
+  );
+  const reverted = (
+    (await rawCall({ method: "getBookmarksById", args: { ids: ["bm-v2-custom"] } })).result!.data as Array<
+      Record<string, unknown>
+    >
+  )[0]!;
+  assert.equal("iconBg" in reverted, false);
+  assert.equal("iconScale" in reverted, false);
+  assert.equal("iconTextMode" in reverted, false);
+
+  // Invalid iconTextMode rejected at RPC boundary
+  const badModeRes = await app.request(
+    "http://worker/rpc/v1/execute",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        protocolVersion: 1,
+        command: {
+          method: "createBookmark",
+          args: { bookmark: { ...baseBm, id: "bm-bad-mode", sortKey: "a2", iconTextMode: "triple" } },
+        },
+      }),
+    },
+    env,
+  );
+  assert.equal(badModeRes.status, 400);
 });

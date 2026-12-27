@@ -139,25 +139,33 @@ function formatPreferencesForWire(raw: string): NonNullable<WorkspaceData["prefe
 }
 
 function serializeBookmarkDoc(
-  bookmark: Bookmark & { iconBg?: string | null; iconScale?: number },
+  bookmark: Bookmark & { iconBg?: string | null; iconScale?: number; iconTextMode?: string },
 ): string {
   const omitBg = bookmark.iconBg === null || bookmark.iconBg === undefined;
   const omitScale = bookmark.iconScale === 100 || bookmark.iconScale === undefined;
-  if (!omitBg && !omitScale) return JSON.stringify(bookmark);
+  const omitTextMode = bookmark.iconTextMode === "initial" || bookmark.iconTextMode === undefined;
+  if (!omitBg && !omitScale && !omitTextMode) return JSON.stringify(bookmark);
   const legacy: Record<string, unknown> = { ...bookmark };
   if (omitBg) delete legacy.iconBg;
   if (omitScale) delete legacy.iconScale;
+  if (omitTextMode) delete legacy.iconTextMode;
   return JSON.stringify(legacy);
 }
 
 function formatBookmarkForWire(raw: string): Bookmark {
-  const parsed = JSON.parse(raw) as Bookmark & { iconBg?: string | null; iconScale?: number };
+  const parsed = JSON.parse(raw) as Bookmark & {
+    iconBg?: string | null;
+    iconScale?: number;
+    iconTextMode?: string;
+  };
   const omitBg = parsed.iconBg === null;
   const omitScale = parsed.iconScale === 100;
-  if (!omitBg && !omitScale) return parsed;
+  const omitTextMode = parsed.iconTextMode === "initial";
+  if (!omitBg && !omitScale && !omitTextMode) return parsed;
   const legacy: Record<string, unknown> = { ...parsed };
   if (omitBg) delete legacy.iconBg;
   if (omitScale) delete legacy.iconScale;
+  if (omitTextMode) delete legacy.iconTextMode;
   return legacy as Bookmark;
 }
 
