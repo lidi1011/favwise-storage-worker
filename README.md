@@ -2,7 +2,9 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/lidi1011/favwise-storage-worker)
 
-Self-hosted Cloudflare Worker storage backend for [Favwise](https://favwise.com) Pro **compute-storage separation (BYOS)**.
+Self-hosted Cloudflare Worker storage backend for **[Favwise](https://favwise.com)** — a minimal, ad-free AI-native bookmark launchpad and full bookmark library ([Chrome Web Store](https://chromewebstore.google.com/detail/favwise-%E2%80%94-new-tab-bookmar/pealcgbbofdghphedjhcmmnpoconjjnj) · [Pricing](https://favwise.com/pricing) · [Remote MCP & API Docs](https://favwise.com/docs/api)).
+
+Favwise Free includes Launchpad, Library, multi-device sync, wallpapers, and full JSON/HTML exports forever. Pro ($9.99/mo, $99.99/yr, or $199.99 lifetime) unlocks **compute-storage separation (BYOS)** so your data lives in your own Cloudflare account:
 
 - **Active storage**: Once switched to **Your Cloudflare**, all live reads and writes for bookmarks, groups, folders, tags, custom themes, workspace preferences, uploaded icons, wallpaper images, and ephemeral AI plan JSON assets go directly to your own **Cloudflare D1** database and **R2** bucket. Favwise hosts account authentication, billing, AI proxy, and encrypted Worker credentials.
 - **Pre-migration copy**: Migration copies records and assets to the destination and verifies checksums before switching `activeBackend` without automatically purging the pre-migration snapshot from the previous backend.
